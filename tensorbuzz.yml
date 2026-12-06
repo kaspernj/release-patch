@@ -1,5 +1,3 @@
-before_script:
-  - npm install
 builds:
   build_1:
     name: Tests
@@ -9,6 +7,11 @@ builds:
       - "!docs/**"
       - "!eslint.config.js"
       - "!fallow-baselines/**"
+    # A build under a `builds:` map can become a persisted image, so TensorBuzz rejects a
+    # dependency install inside its command phases. Declaring the root as a managed
+    # dependency root installs it before the phases run and shares the tree with later builds.
+    dependency_roots:
+      - path: .
     script:
       - npm test
   build_2:
@@ -17,6 +20,8 @@ builds:
       - "**"
       - "!README.md"
       - "!docs/**"
+    dependency_roots:
+      - path: .
     script:
       - npm run eslint
       - npm run fallow:ci

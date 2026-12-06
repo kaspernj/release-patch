@@ -21,6 +21,7 @@ const registryVisibilityWindowSeconds = registryVisibilityWaitSeconds.reduce((to
 const helpText = `Usage:
   release-patch
   release-patch --resume
+  release-patch --bump-branch [--branch <name>]
   release-patch --reconcile-published X.Y.Z --expected-git-head <40-character lowercase SHA>
   release-patch --bootstrap-published X.Y.Z --expected-git-head <40-character lowercase SHA>
   release-patch --help`
@@ -75,11 +76,13 @@ function runCapture(command) {
 /** Matches an exact `vX.Y.Z` release tag with no pre-release or build metadata. */
 const releaseTagPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u
 
+/** @typedef {{help: boolean, resume: boolean, bumpBranch?: boolean, branch?: string, reconcilePublished?: string, bootstrapPublished?: string, expectedGitHead?: string}} CliMode */
+
 /**
  * Parses the CLI invocation, accepting only the documented flags and rejecting anything else so a
  * typo can never be silently ignored and run a destructive default.
  * @param {string[]} argv The full `process.argv`.
- * @returns {{help: boolean, resume: boolean, reconcilePublished?: string, bootstrapPublished?: string, expectedGitHead?: string}} The parsed release mode.
+ * @returns {CliMode} The parsed release mode.
  */
 function parseCliArgs(argv) {
   const args = argv.slice(2)
@@ -90,7 +93,7 @@ function parseCliArgs(argv) {
   if (parser !== undefined) return parser(args)
 
   throw new Error(
-    `release-patch: unknown argument ${JSON.stringify(args[0])}. Supported modes are --resume, ` +
+    `release-patch: unknown argument ${JSON.stringify(args[0])}. Supported modes are --resume, --bump-branch, ` +
     "--reconcile-published X.Y.Z --expected-git-head <SHA>, and " +
     "--bootstrap-published X.Y.Z --expected-git-head <SHA>; run without flags for a normal patch release. " +
     "Reconcile consecutive published gaps by invoking each version separately with its own reviewed SHA."
@@ -99,7 +102,7 @@ function parseCliArgs(argv) {
 
 /**
  * @param {string[]} args CLI arguments beginning with --help.
- * @returns {{help: boolean, resume: boolean}} Help mode.
+ * @returns {CliMode} Help mode.
  */
 function parseHelpArgs(args) {
   if (args.length === 1) return {help: true, resume: false}
@@ -108,7 +111,7 @@ function parseHelpArgs(args) {
 
 /**
  * @param {string[]} args CLI arguments beginning with --resume.
- * @returns {{help: boolean, resume: boolean}} Resume mode.
+ * @returns {CliMode} Resume mode.
  */
 function parseResumeArgs(args) {
   if (args.length === 1) return {help: false, resume: true}
@@ -116,8 +119,34 @@ function parseResumeArgs(args) {
 }
 
 /**
+ * Parses the protected-default-branch bump mode. The branch name is optional; when supplied it must be
+ * a Git-acceptable ref name, checked before any release mutation so a bad name cannot be pushed.
+ * @param {string[]} args CLI arguments beginning with --bump-branch.
+ * @returns {CliMode} Protected-default-branch bump mode.
+ */
+function parseBumpBranchArgs(args) {
+  if (args.length === 1) return {help: false, resume: false, bumpBranch: true}
+
+  const branch = parseBumpBranchNameArg(args)
+
+  if (branch !== null) return {help: false, resume: false, bumpBranch: true, branch}
+
+  return throwInvalidBumpBranchArgs()
+}
+
+/**
+ * @param {string[]} args CLI arguments following --bump-branch.
+ * @returns {string | null} The supplied branch name, or null when the override is absent or unstorable.
+ */
+function parseBumpBranchNameArg(args) {
+  if (args.length !== 3 || args[1] !== "--branch") return null
+
+  return gitSucceeds(["check-ref-format", `refs/heads/${args[2]}`]) ? args[2] : null
+}
+
+/**
  * @param {string[]} args CLI arguments beginning with --reconcile-published.
- * @returns {{help: boolean, resume: boolean, reconcilePublished: string, expectedGitHead: string}} Reconcile mode.
+ * @returns {CliMode} Reconcile mode.
  */
 function parseReconcileArgs(args) {
   if (args.length !== 4) throwInvalidReconcileArgs()
@@ -133,7 +162,7 @@ function parseReconcileArgs(args) {
 
 /**
  * @param {string[]} args CLI arguments beginning with --bootstrap-published.
- * @returns {{help: boolean, resume: boolean, bootstrapPublished: string, expectedGitHead: string}} Bootstrap mode.
+ * @returns {CliMode} Bootstrap mode.
  */
 function parseBootstrapArgs(args) {
   if (args.length !== 4) throwInvalidBootstrapArgs()
@@ -147,10 +176,11 @@ function parseBootstrapArgs(args) {
   }
 }
 
-/** @type {Map<string, (args: string[]) => {help: boolean, resume: boolean, reconcilePublished?: string, bootstrapPublished?: string, expectedGitHead?: string}>} */
+/** @type {Map<string, (args: string[]) => CliMode>} */
 const cliModeParsers = new Map([
   ["--help", parseHelpArgs],
   ["--resume", parseResumeArgs],
+  ["--bump-branch", parseBumpBranchArgs],
   ["--reconcile-published", parseReconcileArgs],
   ["--bootstrap-published", parseBootstrapArgs]
 ])
@@ -183,6 +213,16 @@ function throwInvalidBootstrapArgs() {
   throw new Error(
     "release-patch: published-baseline bootstrap requires `--bootstrap-published X.Y.Z " +
     "--expected-git-head <40-character lowercase SHA>`."
+  )
+}
+
+/**
+ * @returns {never} Always throws.
+ */
+function throwInvalidBumpBranchArgs() {
+  throw new Error(
+    "release-patch: --bump-branch takes no argument, or `--branch <Git-acceptable branch name>`. " +
+    "The default branch is `release/v<version>`."
   )
 }
 
@@ -1457,6 +1497,222 @@ function pushPreparedRelease(releaseTag) {
 }
 
 /**
+ * Default branch that carries a prepared bump commit: `release/v<version>`.
+ * @param {string} releaseTag Exact annotated release tag the prepared commit carries.
+ * @returns {string} The default release branch name.
+ */
+function defaultBumpBranchName(releaseTag) {
+  return `release/${releaseTag}`
+}
+
+/**
+ * Reads exact ref objects from origin without consulting local refs, so a prepared release is judged by
+ * what the remote actually carries rather than by a local view that a retry could have changed.
+ * @param {string[]} refs The refs to read from origin.
+ * @returns {Map<string, string>} Ref name to object SHA.
+ */
+function remoteRefObjects(refs) {
+  const output = runCaptureArgs("git", ["ls-remote", "origin", ...refs])
+
+  /** @type {Map<string, string>} */
+  const objects = new Map()
+
+  for (const line of output.trim().split("\n").filter(Boolean)) {
+    const [object, ref] = line.trim().split(/\s+/u)
+
+    objects.set(ref, object)
+  }
+
+  return objects
+}
+
+/**
+ * Resolves an annotated tag object and the commit it peels to.
+ * @param {string} releaseTag Annotated release tag.
+ * @returns {{tagObject: string, tagCommit: string}} The immutable annotated tag object and its commit.
+ */
+function annotatedTagObjects(releaseTag) {
+  const tagObject = runCaptureArgs("git", ["rev-parse", "--verify", `refs/tags/${releaseTag}^{tag}`]).trim()
+
+  return {tagObject, tagCommit: runCaptureArgs("git", ["rev-parse", "--verify", `${tagObject}^{commit}`]).trim()}
+}
+
+/**
+ * Refuses a prepared bump whose origin branch already carries different source. Only an absent branch,
+ * or one already exactly at the prepared commit, may continue, so a retry never moves or force-updates
+ * a ref that another release owns.
+ * @param {string} branch Prepared release branch.
+ * @param {string} releaseCommit Prepared release commit SHA.
+ */
+function ensureRemoteBumpBranchIsAbsentOrExact(branch, releaseCommit) {
+  const remoteHead = remoteRefObjects([`refs/heads/${branch}`]).get(`refs/heads/${branch}`)
+
+  if (remoteHead === undefined || remoteHead === releaseCommit) return
+
+  throw new Error(
+    `release-patch: origin branch ${branch} already carries ${remoteHead}, not the prepared release commit ` +
+    `${releaseCommit}; refusing to move or force-update it. Nothing was prepared or published.`
+  )
+}
+
+/**
+ * Reports whether origin carries exactly the given branch head and the exact annotated tag object and
+ * its peeled commit. Every read comes from the remote, never from local refs.
+ * @param {string} branch Release branch.
+ * @param {string} releaseTag Annotated release tag.
+ * @param {string} tagObject Immutable annotated tag object SHA.
+ * @param {string} tagCommit Commit the annotated tag peels to.
+ * @returns {boolean} Whether origin carries that exact state.
+ */
+function exactRemoteBumpStateIsOnOrigin(branch, releaseTag, tagObject, tagCommit) {
+  const tagRef = `refs/tags/${releaseTag}`
+  const branchRef = `refs/heads/${branch}`
+  const remote = remoteRefObjects([branchRef, tagRef, `${tagRef}^{}`])
+
+  return remote.get(branchRef) === tagCommit && remote.get(tagRef) === tagObject && remote.get(`${tagRef}^{}`) === tagCommit
+}
+
+/**
+ * Requires origin to carry exactly the prepared branch head and the exact annotated tag object and its
+ * peeled commit.
+ * @param {string} branch Prepared release branch.
+ * @param {string} releaseTag Prepared annotated release tag.
+ * @param {string} tagObject Immutable annotated tag object SHA.
+ * @param {string} tagCommit Commit the annotated tag peels to.
+ */
+function ensureExactRemoteBumpState(branch, releaseTag, tagObject, tagCommit) {
+  if (exactRemoteBumpStateIsOnOrigin(branch, releaseTag, tagObject, tagCommit)) return
+
+  throw new Error(
+    `release-patch: origin does not carry branch ${branch} at ${tagCommit} with annotated tag object ${tagObject} ` +
+    `peeling to ${tagCommit}; the prepared release state on origin is uncertain.`
+  )
+}
+
+/**
+ * Pushes the prepared commit and its annotated tag atomically to the release branch and the tag ref. The
+ * default branch is never a push target, so a protected default branch cannot refuse the release and the
+ * candidate cannot reach origin outside its pull request. A failed command may still have reached origin,
+ * so the remote is read back before deciding whether the same invocation is safely retryable.
+ * @param {string} branch Prepared release branch.
+ * @param {string} releaseCommit Prepared release commit SHA.
+ * @param {string} releaseTag Prepared annotated release tag.
+ * @param {string} tagObject Immutable annotated tag object SHA.
+ */
+function pushPreparedBumpBranch(branch, releaseCommit, releaseTag, tagObject) {
+  try {
+    runArgs("git", [
+      "push",
+      "--atomic",
+      "origin",
+      `${releaseCommit}:refs/heads/${branch}`,
+      `${tagObject}:refs/tags/${releaseTag}`
+    ])
+  } catch (error) {
+    try {
+      ensureExactRemoteBumpState(branch, releaseTag, tagObject, releaseCommit)
+      return
+    } catch {
+      throw new Error(
+        `release-patch: the atomic push of branch ${branch} and tag ${releaseTag} failed with an uncertain remote ` +
+        "outcome. The exact prepared commit and annotated tag were preserved without force, and nothing was " +
+        "published. Inspect origin, then rerun the same `release-patch --bump-branch` invocation to verify.",
+        {cause: error}
+      )
+    }
+  }
+
+  ensureExactRemoteBumpState(branch, releaseTag, tagObject, releaseCommit)
+}
+
+/**
+ * Verifies an already-prepared bump without mutating anything. A tagged-but-unpublished candidate is only
+ * finishable through its pull request: when its commit already belongs to origin master history the pull
+ * request has merged and the finish step is `--resume`; otherwise origin must carry the exact branch and
+ * tag this invocation prepared, and any disagreement fails closed instead of guessing a source.
+ * @param {string} packageName Validated package name.
+ * @param {{tag: string, version: {major: number, minor: number, patch: number}}} latest Prepared release tag.
+ * @param {string} branch Release branch carrying the prepared tag.
+ */
+function ensurePreparedBumpBranchState(packageName, latest, branch) {
+  const version = versionString(latest.version)
+  const {tagObject, tagCommit} = annotatedTagObjects(latest.tag)
+
+  ensureBumpCandidateIsUnmerged(packageName, version, latest.tag, tagCommit)
+
+  if (exactRemoteBumpStateIsOnOrigin(branch, latest.tag, tagObject, tagCommit)) {
+    console.log(
+      `release-patch: ${latest.tag} is already prepared on origin branch ${branch} at ${tagCommit}; nothing was ` +
+      "prepared, pushed or published. Merge the bump pull request, then run `release-patch --resume` to publish " +
+      "exactly this tagged source."
+    )
+
+    return
+  }
+
+  throw new Error(
+    `release-patch: ${packageName}@${version} is not published, and origin does not carry annotated ${latest.tag} ` +
+    `on branch ${branch} at the exact tagged commit ${tagCommit}. Refusing to guess which source this release belongs ` +
+    "to; nothing was prepared or published."
+  )
+}
+
+/**
+ * Refuses a candidate whose tagged commit already belongs to origin master history. That pull request has
+ * merged, so the only correct finish step is the exact-state recovery path — preparing again would race a
+ * release that is already in the default branch.
+ * @param {string} packageName Validated package name.
+ * @param {string} version Candidate version.
+ * @param {string} releaseTag Candidate annotated release tag.
+ * @param {string} tagCommit Commit the annotated tag peels to.
+ */
+function ensureBumpCandidateIsUnmerged(packageName, version, releaseTag, tagCommit) {
+  if (!gitSucceeds(["merge-base", "--is-ancestor", tagCommit, "origin/master"])) return
+
+  throw new Error(
+    `release-patch: ${packageName}@${version} is not published and ${releaseTag} commit ${tagCommit} is already an ` +
+    "ancestor of origin/master, so its bump pull request has merged. Run `release-patch --resume` to publish " +
+    `exactly ${releaseTag}; --bump-branch never publishes a release whose source is not merged through its pull request.`
+  )
+}
+
+/**
+ * Prepares the version-bump artifact with the unchanged release gates, then records it on a release branch
+ * instead of the default branch and publishes nothing. Local master returns to the exact commit it held
+ * before the bump, because the prepared commit reaches the default branch only through its pull request.
+ * @param {{name: string, version?: string, scripts?: Record<string, string>}} packageJson The validated manifest.
+ * @param {string} packageName The validated package name.
+ * @param {string} nextVersion Exact derived version for this candidate.
+ * @param {string | undefined} requestedBranch Branch supplied on the CLI, or undefined for the default.
+ */
+function runBumpBranchRelease(packageJson, packageName, nextVersion, requestedBranch) {
+  const releaseTag = `v${nextVersion}`
+  const branch = requestedBranch ?? defaultBumpBranchName(releaseTag)
+
+  ensureVersionAvailable(packageName, nextVersion)
+
+  const existingVersionManifests = existingVersionManifestFiles()
+  const preReleaseHead = runCaptureArgs("git", ["rev-parse", "--verify", "HEAD"]).trim()
+
+  prepareLocalRelease(packageJson, nextVersion, releaseTag, existingVersionManifests, preReleaseHead)
+
+  const releaseCommit = runCaptureArgs("git", ["rev-parse", "--verify", "HEAD"]).trim()
+  const {tagObject} = annotatedTagObjects(releaseTag)
+
+  ensureRemoteBumpBranchIsAbsentOrExact(branch, releaseCommit)
+  runArgs("git", ["branch", branch, releaseCommit])
+  pushPreparedBumpBranch(branch, releaseCommit, releaseTag, tagObject)
+  runArgs("git", ["reset", "--hard", preReleaseHead])
+
+  console.log(
+    `release-patch: prepared ${releaseTag} on origin branch ${branch} at ${releaseCommit} with annotated tag ` +
+    `${releaseTag}. The default branch was not pushed and nothing was published. Open a pull request from ${branch} ` +
+    "to master, merge it with a merge commit so the tagged commit stays in master history, then run " +
+    "`release-patch --resume` to publish exactly this tagged source."
+  )
+}
+
+/**
  * Restores the exact clean pre-release checkout after any failure before the atomic release push.
  * Since the tree was proven clean beforehand, `git clean -fd` removes only non-ignored files emitted
  * by this attempt; ignored dependency/build output is harmless to the clean-tree preflight.
@@ -1900,11 +2156,15 @@ function runBootstrapMode(version, expectedGitHead) {
 }
 
 /**
- * Runs normal or sequential reconciliation behavior without changing its established state machine.
+ * Runs normal, reconciliation or protected-default-branch behavior without changing the established state
+ * machine. The protected mode prepares a candidate on a release branch and never publishes it, because a
+ * protected default branch can only be advanced through a pull request.
  * @param {string | undefined} reconcilePublished Explicit published reconciliation version.
  * @param {string | undefined} expectedGitHead Operator-reviewed historical commit.
+ * @param {boolean | undefined} bumpBranch Whether this invocation prepares a release branch instead of the default branch.
+ * @param {string | undefined} requestedBranch Branch supplied on the CLI.
  */
-function runTagDerivedMode(reconcilePublished, expectedGitHead) {
+function runTagDerivedMode(reconcilePublished, expectedGitHead, bumpBranch, requestedBranch) {
   // Sync to the authoritative master before reading anything to publish, so the manifest we validate
   // and release is the fast-forwarded master, never stale feature-branch metadata carried across the sync.
   ensureLatestMaster()
@@ -1920,14 +2180,50 @@ function runTagDerivedMode(reconcilePublished, expectedGitHead) {
 
   if (reconcilePublished !== undefined) {
     runReconciledRelease(packageJson, packageName, reconcilePublished, /** @type {string} */ (expectedGitHead), latest)
-  } else {
-    runNormalRelease(packageJson, packageName, latest)
+    return
   }
+
+  if (bumpBranch) {
+    runBumpBranchMode(packageJson, packageName, latest, requestedBranch)
+    return
+  }
+
+  runNormalRelease(packageJson, packageName, latest)
 }
 
-/** Runs the release, choosing a normal patch release or a resume based on the CLI arguments. */
+/**
+ * Runs the protected-default-branch bump. When the latest annotated tag is published, the next patch is
+ * preflighted and prepared on its release branch. When it is not, that tag is the candidate an earlier
+ * invocation prepared, so the run verifies origin's exact branch and tag state instead of deriving a
+ * different version — a rerun is idempotent and never publishes an unmerged candidate.
+ * @param {{name: string, version?: string, scripts?: Record<string, string>}} packageJson The validated manifest.
+ * @param {string} packageName The validated package name.
+ * @param {{tag: string, version: {major: number, minor: number, patch: number}} | null} latest The latest annotated release tag.
+ * @param {string | undefined} requestedBranch Branch supplied on the CLI.
+ */
+function runBumpBranchMode(packageJson, packageName, latest, requestedBranch) {
+  if (latest === null) {
+    throw new Error(
+      "release-patch: --bump-branch could not find a valid annotated vX.Y.Z release tag to derive the next version " +
+      "from. For an already-published package with no tags, use --bootstrap-published X.Y.Z --expected-git-head <SHA>. " +
+      "For a brand-new package, create an annotated tag matching package.json and HEAD and publish it with --resume."
+    )
+  }
+
+  const latestVersion = versionString(latest.version)
+
+  if (lookupPublishedVersion(`${packageName}@${latestVersion}`).trim() === "") {
+    ensurePreparedBumpBranchState(packageName, latest, requestedBranch ?? defaultBumpBranchName(latest.tag))
+
+    return
+  }
+
+  runBumpBranchRelease(packageJson, packageName, deriveNextPatchVersion(latest.version), requestedBranch)
+}
+
+/** Runs the release, choosing a normal patch release, a protected-default-branch bump, or a resume based on the CLI arguments. */
 function main() {
-  const {help, resume, reconcilePublished, bootstrapPublished, expectedGitHead} = parseCliArgs(process.argv)
+  const {help, resume, bumpBranch, branch, reconcilePublished, bootstrapPublished, expectedGitHead} = parseCliArgs(process.argv)
 
   if (help) {
     console.log(helpText)
@@ -1948,7 +2244,7 @@ function main() {
     return
   }
 
-  runTagDerivedMode(reconcilePublished, expectedGitHead)
+  runTagDerivedMode(reconcilePublished, expectedGitHead, bumpBranch, branch)
 }
 
 try {

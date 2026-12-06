@@ -44,6 +44,31 @@ release-patch --resume
 
 `--resume` publishes the **existing** latest annotated tag without bumping, committing or creating another tag. It syncs `master`, requires the tag to be an ancestor of current master history, and requires current master's package name/version to match the tagged release identity. It then binds the exact synced master commit and annotated tag object, creates an isolated detached Git worktree at that tag's commit, validates the tagged manifest and re-runs the dependency, build and dry-run gates there. Immediately before the atomic push and again before publication, it requires both worktree HEAD and the clean tree to remain at that exact tagged commit. The non-force atomic push uses the validated object IDs as sources for `refs/heads/master` and the release tag, so concurrent local ref movement cannot change what reaches `origin` and conflicting remote movement is still rejected. This keeps later master changes out of the package while publishing and verifying the exact tagged version. The temporary worktree is removed and the caller's original branch or detached checkout is restored after every success or failure. SIGINT and SIGTERM are deferred through that cleanup and then re-delivered to preserve signal termination semantics; an accompanying release or cleanup error is still reported. If the version is already published, `--resume` is a verified no-op. Resume cannot be combined with another release mode.
 
+## Releasing through a protected default branch
+
+When the repository's default branch is protected against direct pushes, `git push --atomic origin master v<version>` is refused before anything reaches `origin` or npm, and the bump can only land through a pull request. `--bump-branch` cuts that bump with the unchanged validation and preparation phases and never targets the default branch:
+
+```sh
+release-patch --bump-branch                            # default branch: release/v<version>
+release-patch --bump-branch --branch release/2026-12-hotfix
+```
+
+The run performs the same preflight and gates as a normal release — clean-tree check, `master` sync, manifest validation, npm authentication, authoritative tag fetch, published-baseline confirmation, next-patch derivation, registry duplicate check, dependency install, version write, build, publish dry-run, the version-manifest commit, the stray-change guard, and the annotated tag — then pushes the prepared commit and its annotated tag atomically to `refs/heads/release/v<version>` and `refs/tags/v<version>`. `refs/heads/master` is never a push target, and `npm publish` never runs in this mode: the candidate is not merged yet, so publishing it would put an unmerged source on the registry. Local `master` returns to the exact commit it held before the bump, so the prepared commit reaches the default branch only through its pull request.
+
+Finish the release after the pull request merges:
+
+```sh
+release-patch --resume
+```
+
+`--resume` is the existing exact-state recovery path. It syncs `master`, requires the annotated tag's commit to be an ancestor of current `master` — true only once the bump pull request has merged — requires `package.json` to match the tag, re-runs the dependency, build and dry-run gates inside an isolated detached worktree at the exact tagged commit, and publishes and verifies that tree. Because the merge already advanced `master`, the atomic push carries refs `origin` already holds and moves nothing.
+
+Merge the bump with a merge commit, not a squash or a rebase: the annotated tag names the prepared commit, and a rewritten merge leaves that commit outside `master` history, where `--resume` correctly refuses it.
+
+Merging and publishing are separate gates, and neither belongs to the helper. The helper reads no hosting-provider state, so the pull request may be merged only after that repository's required checks report a terminal success for the exact head being merged; a missing, pending, red, superseded or head-mismatched check set is not a pass, and a provider's `mergeable: true` says nothing about them. `--resume` then refuses to publish any source that is not already merged.
+
+**Retrying is idempotent.** Rerunning the same `--bump-branch` invocation after the branch and tag already exist on origin reads back origin's exact branch head, annotated tag object and peeled commit, reports the prepared state, and mutates nothing — it never derives a second version, never moves a ref, and never publishes. It fails closed when origin's branch carries a different source than the tag, when the branch already exists at another commit, when the candidate version is already published, or when the tag's commit is already on `master` — in which case the correct next command is `--resume`. A push whose remote outcome is uncertain preserves the exact prepared commit and tag without force and directs the same invocation to be rerun after inspection.
+
 ## Bootstrapping an already-published no-tag package
 
 Use this one-time mode when a package is already published on npm but its repository has never had a
@@ -152,6 +177,8 @@ You can also run it ad hoc without adding a script:
 ```sh
 npx release-patch
 ```
+
+When the repository's default branch is protected, prepare the bump on a release branch and finish it after its pull request merges — see [Releasing through a protected default branch](#releasing-through-a-protected-default-branch).
 
 ## Requirements
 

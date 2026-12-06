@@ -237,6 +237,36 @@ import {appendFileSync} from "node:fs"
 const args = process.argv.slice(2)
 appendFileSync(process.env.COMMAND_LOG, "git " + args.join(" ") + "\\n")
 
+function resolveSha(source) {
+  if (/^[0-9a-f]{40}$/u.test(source)) return source
+  return execFileSync(process.env.REAL_GIT, ["rev-parse", "--verify", source], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"]
+  }).trim()
+}
+
+function originMasterSha() {
+  return execFileSync(process.env.REAL_GIT, [
+    "--git-dir",
+    process.env.GIT_ORIGIN_PATH,
+    "rev-parse",
+    "--verify",
+    "refs/heads/master"
+  ], {encoding: "utf8", stdio: ["ignore", "pipe", "ignore"]}).trim()
+}
+
+// A protected default branch refuses a push that would move it. A ref that already carries the pushed
+// object is reported up to date and never reaches the instance hook, so an idempotent push stays allowed.
+function wouldMoveProtectedMaster(pushArgs) {
+  return pushArgs.slice(3).some((refspec) => {
+    const separator = refspec.indexOf(":")
+    const source = separator >= 0 ? refspec.slice(0, separator) : refspec
+    const target = separator >= 0 ? refspec.slice(separator + 1) : "refs/heads/" + refspec
+
+    return target === "refs/heads/master" && resolveSha(source) !== originMasterSha()
+  })
+}
+
 try {
   if (args[0] === "remote" && args[1] === "get-url" && args.includes("--push") && process.env.GIT_ORIGIN_URL) {
     const configuredUrls = (process.env.GIT_ORIGIN_URLS ?? process.env.GIT_ORIGIN_URL).split("\\n")
@@ -252,6 +282,10 @@ try {
       "refs/heads/master",
       process.env.GIT_ADVANCE_ORIGIN_MASTER_ON_TAG_FETCH
     ], {stdio: "inherit"})
+  }
+  if (process.env.GIT_PROTECTED_MASTER === "1" && args[0] === "push" && wouldMoveProtectedMaster(args)) {
+    process.stderr.write("remote: error: remote hook function rejected\\nremote: Not allowed to push to protected branch master\\nerror: failed to push some refs to 'origin'\\n")
+    process.exit(1)
   }
   if (process.env.GIT_ATOMIC_PUSH_FAIL === "1" && args[0] === "push" && args.includes("--atomic")) process.exit(1)
   if (process.env.GIT_TAG_PUSH_FAIL === "1" && args[0] === "push" && args.some((arg) => arg.includes(":refs/tags/"))) process.exit(1)
@@ -2580,4 +2614,196 @@ test("does not let a malicious package name reach the shell or the registry", ()
   } finally {
     rmSync(markerDirectory, {force: true, recursive: true})
   }
+})
+
+// --- Protected default branch: the bump is prepared on a release branch and finished after the pull request merges. ---
+
+/**
+ * Reads an exact ref object from the bare origin fixture.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {string} ref Ref name to read.
+ * @returns {string | null} The object SHA, or null when origin does not carry the ref.
+ */
+function originRef(context, ref) {
+  try {
+    return git(context.origin, ["rev-parse", "--verify", ref]).trim()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Asserts the recorded push targets the prepared release branch and its exact tag, never the default
+ * branch, and that no publication ran before the pull request merged.
+ * @param {string[]} commands The command lines invoked by the CLI.
+ * @param {string} branch Expected release branch ref.
+ * @param {string} releaseTag Expected release tag ref.
+ */
+function assertPushTargetsReleaseBranch(commands, branch, releaseTag) {
+  const pushes = commands.filter((line) => line.startsWith("git push"))
+
+  assert.equal(pushes.length, 1, "the prepared bump must be pushed atomically in a single push")
+  assert.equal(pushes[0].includes("refs/heads/master"), false, "the protected default branch must never be a push target")
+  assert.ok(pushes[0].includes(`:refs/heads/${branch}`), `the push must target the release branch: ${pushes[0]}`)
+  assert.ok(pushes[0].includes(`:refs/tags/${releaseTag}`), `the push must target the exact tag: ${pushes[0]}`)
+  assert.equal(commands.includes("npm publish"), false, "the prepared candidate must never be published before its merge")
+}
+
+/**
+ * Asserts the isolated registry fixture still holds exactly the seeded specs.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {string[]} expected The specs expected to remain published.
+ */
+function assertRegistryUnchanged(context, expected) {
+  assert.deepEqual(registryOf(context), expected)
+}
+
+/**
+ * Prepares a protected-default-branch bump and returns the commit origin's release branch carries. Every
+ * protected-flow scenario starts from this state, and the shared assertions are the flow's guarantees: one
+ * atomic push that targets the release branch and its tag, never the default branch, and no publication.
+ * @param {ScenarioContext} context The scenario context.
+ * @returns {string} The prepared release commit on origin.
+ */
+function prepareProtectedBump(context) {
+  const commands = release(context, {args: ["--bump-branch"], env: {GIT_PROTECTED_MASTER: "1"}})
+
+  assertPushTargetsReleaseBranch(commands, "release/v1.0.1", "v1.0.1")
+
+  const preparedCommit = originRef(context, "refs/heads/release/v1.0.1")
+
+  assert.ok(preparedCommit, "origin must carry the prepared release branch")
+
+  return preparedCommit
+}
+
+test("reproduces the protected-branch refusal for a normal release without moving origin or npm", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const baselineCommit = revParse(context.origin, "master")
+
+    const {failure, output} = runCli(context, {env: {GIT_PROTECTED_MASTER: "1"}})
+
+    assert.ok(failure, "a protected default branch must refuse the normal release push")
+    assert.match(output, /Not allowed to push to protected branch master/u)
+
+    assert.equal(originRef(context, "refs/heads/master"), baselineCommit, "the protected default branch must not move")
+    assert.equal(originRef(context, "refs/tags/v1.0.1"), null, "the release tag must not reach origin on a refused push")
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+  })
+})
+
+test("the protected flow prepares the bump on a release branch without pushing the default branch or publishing", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const baselineCommit = revParse(context.origin, "master")
+    const preparedCommit = prepareProtectedBump(context)
+
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+    assert.equal(originRef(context, "refs/heads/master"), baselineCommit, "the protected default branch must stay where it was")
+    assert.equal(git(context.origin, ["cat-file", "-t", "v1.0.1"]).trim(), "tag", "the prepared tag must be an annotated tag object")
+    assert.equal(originRef(context, "refs/tags/v1.0.1^{commit}"), preparedCommit, "the annotated tag must peel to the prepared commit")
+    assert.equal(revParse(context.work, "master"), baselineCommit, "local master must return to the pre-release commit")
+    assert.equal(git(context.work, ["status", "--porcelain"]).trim(), "", "the tree must stay clean after the prepared bump")
+  })
+})
+
+test("the protected flow publishes the exact merged source only after the bump pull request merges", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+
+    // The provider merge is the only thing that advances the protected default branch.
+    git(context.origin, ["update-ref", "refs/heads/master", preparedCommit])
+    clearCommands(context)
+
+    const commands = release(context, {args: ["--resume"], env: {GIT_PROTECTED_MASTER: "1"}})
+
+    assert.ok(commands.includes("npm publish"), "the finish step publishes the merged candidate")
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0", "my-pkg@1.0.1"])
+
+    const publishedSource = JSON.parse(git(context.work, ["show", "v1.0.1:package.json"]))
+
+    assert.equal(publishedSource.name, "my-pkg")
+    assert.equal(publishedSource.version, "1.0.1", "the published artifact must come from the exact tagged source")
+    assert.equal(originRef(context, "refs/tags/v1.0.1^{commit}"), preparedCommit, "the tag must still name the prepared commit")
+    assert.equal(originRef(context, "refs/heads/master"), preparedCommit, "the merged source must be the published source")
+  })
+})
+
+test("retrying the protected preparation is idempotent and mutates nothing", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+
+    clearCommands(context)
+    const output = runCli(context, {args: ["--bump-branch"], env: {GIT_PROTECTED_MASTER: "1"}})
+
+    assert.equal(output.failure, undefined, `the retry must be a verified no-op:\n${output.output}`)
+    assert.match(output.output, /already prepared on origin branch release\/v1\.0\.1/u)
+    assertNoReleaseMutations(commandsOf(context))
+
+    assert.equal(originRef(context, "refs/heads/release/v1.0.1"), preparedCommit, "the retry must not move the prepared branch")
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+  })
+})
+
+test("the protected flow fails closed when origin's release branch carries a different source than the tag", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    prepareProtectedBump(context)
+
+    git(context.work, ["commit", "--allow-empty", "-m", "unrelated work"])
+    const unrelated = revParse(context.work, "HEAD")
+
+    // Put the object on origin through a branch, then move the prepared branch ref onto it so origin's
+    // branch and the annotated tag disagree about which source this release belongs to.
+    git(context.work, ["push", "origin", `${unrelated}:refs/heads/unrelated`])
+    git(context.origin, ["update-ref", "refs/heads/release/v1.0.1", unrelated])
+    clearCommands(context)
+
+    const {failure, output} = runCli(context, {args: ["--bump-branch"], env: {GIT_PROTECTED_MASTER: "1"}})
+
+    assert.ok(failure, "a branch that disagrees with the tag must fail closed")
+    assert.match(output, /does not carry annotated v1\.0\.1 on branch release\/v1\.0\.1/u)
+    assertNoReleaseMutations(commandsOf(context))
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+  })
+})
+
+test("the protected flow fails closed when the candidate version is already published", () => {
+  withRelease({
+    name: "my-pkg",
+    scripts: {},
+    packageLock: true,
+    annotatedTags: ["v1.0.0"],
+    published: ["my-pkg@1.0.0", "my-pkg@1.0.1"]
+  }, (context) => {
+    assertBlocked(context, /my-pkg@1\.0\.1 is already published/u, {args: ["--bump-branch"], env: {GIT_PROTECTED_MASTER: "1"}})
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0", "my-pkg@1.0.1"])
+  })
+})
+
+test("the protected flow refuses to publish a candidate whose pull request has not merged", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    prepareProtectedBump(context)
+    clearCommands(context)
+
+    const {failure, output} = runCli(context, {args: ["--resume"], env: {GIT_PROTECTED_MASTER: "1"}})
+
+    assert.ok(failure, "an unmerged candidate must not be published")
+    assert.match(output, /is not an ancestor of current master/u)
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+  })
+})
+
+test("documents the protected-default-branch bump in CLI help without touching release state", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"]}, (context) => {
+    const result = runCli(context, {args: ["--help"]})
+
+    assert.equal(result.failure, undefined, `expected help to succeed:\n${result.output}`)
+    assert.match(result.output, /release-patch --bump-branch \[--branch <name>\]/u)
+    assertNoReleaseMutations(commandsOf(context))
+  })
+})
+
+test("rejects a branch name Git cannot store before any release mutation", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"]}, (context) => {
+    assertBlocked(context, /--bump-branch takes no argument, or/u, {args: ["--bump-branch", "--branch", "release/../v1.0.1"]})
+  })
 })
