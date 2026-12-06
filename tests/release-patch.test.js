@@ -4,7 +4,8 @@ import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wri
 import {tmpdir} from "node:os"
 import {dirname, join, resolve} from "node:path"
 import test from "node:test"
-import {fileURLToPath} from "node:url"
+import {fileURLToPath, pathToFileURL} from "node:url"
+import {createProviderClient, evaluateRequiredChecks, parseGateConfig} from "../bin/ci-gate.js"
 
 const testDirectory = dirname(fileURLToPath(import.meta.url))
 const projectRoot = resolve(testDirectory, "..")
@@ -2805,5 +2806,551 @@ test("documents the protected-default-branch bump in CLI help without touching r
 test("rejects a branch name Git cannot store before any release mutation", () => {
   withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"]}, (context) => {
     assertBlocked(context, /--bump-branch takes no argument, or/u, {args: ["--bump-branch", "--branch", "release/../v1.0.1"]})
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The pull-request owner flow (`--finish-through-pr`). The provider here is a scripted fixture, so a test
+// can hold `mergeable: true` while the required matrix is still pending and then complete the generation,
+// without ever reaching a live instance. What the tests assert is the shipped behaviour: a verdict at the
+// exact live head, and a merge readback that still names that same source before anything is published.
+// ---------------------------------------------------------------------------
+
+const gateIdentity = {host: "forgejo.test", owner: "diestoeckels", repo: "velocious-fixture"}
+const gateRequiredContexts = ["TensorBuzz: Lint", "TensorBuzz: Tests"]
+const gateHead = "1111111111111111111111111111111111111111"
+const movedHead = "2222222222222222222222222222222222222222"
+
+// The gate file is declared in the scenario's ignore list so the clean-tree preflight sees the same state
+// a committed gate file produces in a real checkout.
+const gateGitignore = "node_modules\nrelease-gate.json\n"
+
+/**
+ * @param {string} context Context name.
+ * @param {string} status Row status.
+ * @param {string} [time] Row timestamp.
+ * @param {string} [description] Row description.
+ * @returns {{context: string, status: string, description: string, created_at: string}} Provider-shaped status row.
+ */
+function providerRow(context, status, time = "2026-12-06T10:00:00Z", description = "") {
+  return {context, status, description, created_at: time}
+}
+
+/**
+ * @param {string} headSha Commit the provider reports the generation for.
+ * @param {Array<Record<string, string>>} rows Provider-shaped rows.
+ * @returns {{sha: string, statuses: Array<Record<string, string>>}} Combined status payload.
+ */
+function providerGeneration(headSha, rows) {
+  return {sha: headSha, statuses: rows}
+}
+
+/**
+ * @param {number} number Pull request number.
+ * @param {string} headSha Live head.
+ * @param {{merged?: boolean, mergeable?: boolean, mergeCommitSha?: string | null}} [state] Provider state.
+ * @returns {Record<string, unknown>} Pull payload in the provider's field shape.
+ */
+function providerPull(number, headSha, state = {}) {
+  return {
+    number,
+    state: state.merged ? "closed" : "open",
+    merged: state.merged === true,
+    mergeable: state.mergeable !== false,
+    head: {sha: headSha},
+    merge_commit_sha: state.mergeCommitSha ?? null
+  }
+}
+
+/**
+ * A scripted provider that serves its entries in order, so the same route can answer pending on the first
+ * read and success on the next. Every call is recorded, which is how these tests prove that a refused gate
+ * never reaches the merge endpoint.
+ * @param {Array<{method: string, path: string, payload: unknown, status?: number}>} scripted Routes to serve in order.
+ * @returns {{fetchImpl: (url: string, init: {method: string, headers: Record<string, string>, body?: string}) => Promise<{status: number, payload: unknown}>, calls: string[]}} Scripted provider.
+ */
+function scriptedProvider(scripted) {
+  /** @type {string[]} */
+  const calls = []
+  const served = new Set()
+
+  return {
+    calls,
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname
+      calls.push(`${init.method} ${path}${init.body === undefined ? "" : ` ${init.body}`}`)
+
+      const index = scripted.findIndex((entry, position) => entry.method === init.method && path.endsWith(entry.path) && !served.has(position))
+
+      if (index < 0) return {status: 404, payload: {message: "not_found"}}
+
+      served.add(index)
+
+      return {status: scripted[index].status ?? 200, payload: scripted[index].payload}
+    }
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} [overrides] Declared gate fields to change.
+ * @returns {ReturnType<typeof parseGateConfig>} Validated gate configuration.
+ */
+function gateConfig(overrides = {}) {
+  return parseGateConfig({
+    provider: "forgejo",
+    host: gateIdentity.host,
+    owner: gateIdentity.owner,
+    repo: gateIdentity.repo,
+    requiredContexts: gateRequiredContexts,
+    ...overrides
+  })
+}
+
+/**
+ * Asserts a scripted generation refuses the gate and that the refusal never reached the merge endpoint.
+ * @param {string[]} calls Recorded provider calls.
+ * @param {ReturnType<typeof evaluateRequiredChecks>} verdict Gate verdict.
+ * @param {RegExp} pattern Reason the verdict must report.
+ */
+function assertGateRefusesWithoutMerge(calls, verdict, pattern) {
+  assert.equal(verdict.passed, false, "the gate must refuse")
+  assert.match(verdict.reasons.join("; "), pattern)
+  assert.equal(calls.some((call) => call.startsWith("POST")), false, "a refused gate must not attempt a merge")
+}
+
+/**
+ * Reads a scripted generation through the provider client and judges it.
+ * @param {Array<{method: string, path: string, payload: unknown}>} scripted Routes to serve in order.
+ * @param {Record<string, unknown>} [overrides] Declared gate fields to change.
+ * @returns {Promise<{calls: string[], verdict: ReturnType<typeof evaluateRequiredChecks>}>} Calls and verdict.
+ */
+async function gateVerdictFromScriptedProvider(scripted, overrides = {}) {
+  const provider = scriptedProvider(scripted)
+  const config = gateConfig(overrides)
+  const client = createProviderClient(config, provider.fetchImpl, "fixture-token")
+  const headSha = gateHeadOf(await client.readPullRequest(7))
+  const generation = await client.readStatuses(headSha)
+
+  return {calls: provider.calls, verdict: evaluateRequiredChecks(generation.reportedSha, generation.rows, config.requiredContexts)}
+}
+
+/**
+ * @param {{headSha: string | null}} pull Pull state.
+ * @returns {string} The head the fixture must report for a flow to be runnable.
+ */
+function gateHeadOf(pull) {
+  const headSha = pull.headSha
+
+  assert.ok(headSha !== null, "the scripted pull request must report a head commit")
+
+  return headSha
+}
+
+/**
+ * Writes the consumer's declared required matrix into the scenario package root.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {Record<string, unknown>} [overrides] Declared gate fields to change.
+ */
+function writeGateConfig(context, overrides = {}) {
+  writeFileSync(join(context.work, "release-gate.json"), JSON.stringify({
+    provider: "forgejo",
+    host: gateIdentity.host,
+    owner: gateIdentity.owner,
+    repo: gateIdentity.repo,
+    requiredContexts: gateRequiredContexts,
+    ...overrides
+  }, null, 2) + "\n")
+}
+
+/**
+ * The module the shipped command is started with, so `--finish-through-pr` reads its pull request, its
+ * generation and its merge from a scripted fixture exactly as it would from a live instance.
+ * @returns {string} Module contents.
+ */
+function fakeProviderFetchModule() {
+  return `#!/usr/bin/env node
+import {appendFileSync, readFileSync} from "node:fs"
+
+const scripted = JSON.parse(readFileSync(process.env.PROVIDER_FIXTURE_FILE, "utf8"))
+const served = new Set()
+
+globalThis.fetch = async (url, init) => {
+  const path = new URL(url).pathname
+  appendFileSync(process.env.COMMAND_LOG, init.method + " " + path + "\\n")
+
+  const index = scripted.findIndex((entry, position) => entry.method === init.method && path.endsWith(entry.path) && !served.has(position))
+
+  if (index < 0) return {status: 404, text: async () => JSON.stringify({message: "not_found"})}
+
+  served.add(index)
+
+  return {status: scripted[index].status ?? 200, text: async () => JSON.stringify(scripted[index].payload)}
+}
+`
+}
+
+/**
+ * Runs the shipped command against the scripted provider.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {Array<{method: string, path: string, payload: unknown}>} scripted Routes to serve in order.
+ * @param {number} prNumber Pull request number.
+ * @returns {{failure?: Error & {status?: number}, stdout: string, stderr: string, output: string}} The run result.
+ */
+function runGateCli(context, scripted, prNumber) {
+  const fixtureFile = join(context.workspace, "provider-fixture.json")
+  const moduleFile = join(context.workspace, "fake-provider-fetch.mjs")
+
+  writeFileSync(fixtureFile, JSON.stringify(scripted))
+  writeExecutable(moduleFile, fakeProviderFetchModule())
+
+  const env = cliEnvironment(context, {
+    GIT_ORIGIN_URL: `git@${gateIdentity.host}:${gateIdentity.owner}/${gateIdentity.repo}.git`,
+    PROVIDER_FIXTURE_FILE: fixtureFile,
+    RELEASE_PATCH_GATE_TOKEN: "fixture-token"
+  })
+
+  try {
+    const stdout = execFileSync(process.execPath, ["--import", pathToFileURL(moduleFile).href, releasePatchBin, "--finish-through-pr", String(prNumber)], {cwd: context.work, env, encoding: "utf8", stdio: "pipe"})
+
+    return {failure: undefined, stdout, stderr: "", output: stdout}
+  } catch (error) {
+    return failureResult(error)
+  }
+}
+
+/**
+ * Simulates what the provider does when a pull request merges: the default branch advances to a merge
+ * commit whose second parent is the prepared candidate. The commit is built with real git so the flow's
+ * merge readback is judged against genuine ancestry rather than an assumption.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {string} preparedCommit The candidate commit on the release branch.
+ * @returns {string} The merge commit origin's master now carries.
+ */
+function simulateProviderMerge(context, preparedCommit) {
+  git(context.work, ["checkout", "-B", "provider-merge-simulation", "master"])
+  git(context.work, ["merge", "--no-ff", "-m", "Merge pull request from release/v1.0.1", preparedCommit])
+
+  const mergeCommit = revParse(context.work, "HEAD")
+
+  git(context.work, ["push", "origin", `${mergeCommit}:refs/heads/master`])
+  git(context.work, ["checkout", "master"])
+
+  return mergeCommit
+}
+
+/**
+ * Asserts the shipped command refused without merging or publishing anything.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {number} prNumber Pull request number the fixture serves.
+ */
+function assertNoGateMutation(context, prNumber) {
+  const commands = commandsOf(context)
+
+  assert.equal(commands.some((line) => line.startsWith("POST")), false, `no merge may be attempted for pull request ${prNumber}`)
+  assert.equal(ranCommand(commands, "npm publish"), false, "a refused gate must not publish")
+  assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+}
+
+test("the gate refuses the measured shape where the provider reports mergeable while required CI is pending", async () => {
+  const provider = scriptedProvider([
+    {method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})},
+    {method: "GET", path: `/commits/${gateHead}/status`, payload: providerGeneration(gateHead, [
+      providerRow("TensorBuzz: Lint", "pending"),
+      providerRow("TensorBuzz: Tests", "success")
+    ])}
+  ])
+
+  const client = createProviderClient(gateConfig(), provider.fetchImpl, "fixture-token")
+  const pull = await client.readPullRequest(7)
+
+  assert.equal(pull.mergeable, true, "the fixture must reproduce the provider reporting the pull request mergeable")
+
+  const generation = await client.readStatuses(gateHeadOf(pull))
+
+  assert.equal(generation.reportedSha, gateHead, "the fixture must report the generation for the exact head")
+  assertGateRefusesWithoutMerge(provider.calls, evaluateRequiredChecks(generation.reportedSha, generation.rows, gateRequiredContexts), /context "TensorBuzz: Lint" reports pending/u)
+})
+
+test("the gate refuses when a declared required context is missing from the generation", async () => {
+  const verdict = await gateVerdictFromScriptedProvider([
+    {method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})},
+    {method: "GET", path: `/commits/${gateHead}/status`, payload: providerGeneration(gateHead, [providerRow("TensorBuzz: Lint", "success")])}
+  ])
+
+  assertGateRefusesWithoutMerge(verdict.calls, verdict.verdict, /required context "TensorBuzz: Tests" is missing/u)
+})
+
+test("the gate refuses a required context that reports a failure", async () => {
+  const verdict = await gateVerdictFromScriptedProvider([
+    {method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})},
+    {method: "GET", path: `/commits/${gateHead}/status`, payload: providerGeneration(gateHead, [
+      providerRow("TensorBuzz: Lint", "success"),
+      providerRow("TensorBuzz: Tests", "failure", "2026-12-06T10:05:00Z", "1 test failed")
+    ])}
+  ])
+
+  assertGateRefusesWithoutMerge(verdict.calls, verdict.verdict, /context "TensorBuzz: Tests" reports failure/u)
+})
+
+test("the gate refuses a superseded row even when the provider stores it as a terminal status", async () => {
+  const verdict = await gateVerdictFromScriptedProvider([
+    {method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})},
+    {method: "GET", path: `/commits/${gateHead}/status`, payload: providerGeneration(gateHead, [
+      providerRow("TensorBuzz: Lint", "success"),
+      providerRow("TensorBuzz: Tests", "error", "2026-12-06T10:05:00Z", "Cancelled on TensorBuzz (superseded_by_newer_build_group)")
+    ])}
+  ])
+
+  assertGateRefusesWithoutMerge(verdict.calls, verdict.verdict, /TensorBuzz: Tests" is superseded/u)
+})
+
+test("the gate judges the newest row per context, not the whole reported history", async () => {
+  const verdict = await gateVerdictFromScriptedProvider([
+    {method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})},
+    {method: "GET", path: `/commits/${gateHead}/status`, payload: providerGeneration(gateHead, [
+      providerRow("TensorBuzz: Lint", "pending", "2026-12-06T10:00:00Z"),
+      providerRow("TensorBuzz: Lint", "success", "2026-12-06T10:12:00Z"),
+      providerRow("TensorBuzz: Tests", "success")
+    ])}
+  ])
+
+  assert.equal(verdict.verdict.passed, true, `the completed generation must pass:\n${verdict.verdict.reasons.join("; ")}`)
+})
+
+test("the gate refuses when nothing was reported for the exact head", async () => {
+  const verdict = await gateVerdictFromScriptedProvider([
+    {method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})},
+    {method: "GET", path: `/commits/${gateHead}/status`, payload: providerGeneration(gateHead, [])}
+  ])
+
+  assertGateRefusesWithoutMerge(verdict.calls, verdict.verdict, /no check rows were reported/u)
+})
+
+test("the gate refuses a context outside the declared matrix so a grown matrix cannot pass on a partial tally", async () => {
+  const verdict = await gateVerdictFromScriptedProvider([
+    {method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})},
+    {method: "GET", path: `/commits/${gateHead}/status`, payload: providerGeneration(gateHead, [
+      providerRow("TensorBuzz: Lint", "success"),
+      providerRow("TensorBuzz: Tests", "success"),
+      providerRow("TensorBuzz: Browser Tests", "pending")
+    ])}
+  ])
+
+  assertGateRefusesWithoutMerge(verdict.calls, verdict.verdict, /context "TensorBuzz: Browser Tests" reports pending/u)
+})
+
+test("the gate refuses an empty declared matrix instead of guessing which checks the repository requires", () => {
+  assert.throws(() => gateConfig({requiredContexts: []}), /must declare a non-empty requiredContexts list/u)
+})
+
+test("the provider client merges only through the provider's own normal endpoint shape", async () => {
+  const provider = scriptedProvider([
+    {method: "POST", path: "/pulls/7/merge", payload: {message: ""}},
+    {method: "POST", path: "/pulls/7/merge", payload: {message: ""}}
+  ])
+
+  await createProviderClient(gateConfig(), provider.fetchImpl, "fixture-token").mergePullRequest(7)
+  await createProviderClient(gateConfig({provider: "github"}), provider.fetchImpl, "fixture-token").mergePullRequest(7)
+
+  assert.deepEqual(provider.calls, [
+    `POST /api/v1/repos/${gateIdentity.owner}/${gateIdentity.repo}/pulls/7/merge {"Do":"merge"}`,
+    `POST /repos/${gateIdentity.owner}/${gateIdentity.repo}/pulls/7/merge {"merge_method":"merge"}`
+  ])
+})
+
+test("the shipped command refuses to merge or publish while the required matrix is pending at the exact head", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const baselineCommit = revParse(context.origin, "master")
+    const preparedCommit = prepareProtectedBump(context)
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const {failure, output} = runGateCli(context, [
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, preparedCommit, {mergeable: true})},
+      {method: "GET", path: `/commits/${preparedCommit}/status`, payload: providerGeneration(preparedCommit, [
+        providerRow("TensorBuzz: Lint", "pending"),
+        providerRow("TensorBuzz: Tests", "success")
+      ])}
+    ], 7)
+
+    assert.ok(failure, "pending required CI must refuse the shipped command")
+    assert.match(output, /gate is not satisfied/u)
+    assert.match(output, /context "TensorBuzz: Lint" reports pending/u)
+
+    assertNoGateMutation(context, 7)
+    assert.equal(originRef(context, "refs/heads/master"), baselineCommit, "the protected default branch must not move")
+    assert.equal(originRef(context, "refs/heads/release/v1.0.1"), preparedCommit, "the candidate must stay where the flow prepared it")
+  })
+})
+
+test("the shipped command merges and publishes the exact candidate once the generation completes with successes", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+    const mergeCommit = simulateProviderMerge(context, preparedCommit)
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const open = providerPull(7, preparedCommit, {mergeable: true})
+    const merged = providerPull(7, preparedCommit, {merged: true, mergeCommitSha: mergeCommit})
+    const green = providerGeneration(preparedCommit, [providerRow("TensorBuzz: Lint", "success"), providerRow("TensorBuzz: Tests", "success")])
+
+    const {failure, output} = runGateCli(context, [
+      {method: "GET", path: "/pulls/7", payload: open},
+      {method: "GET", path: `/commits/${preparedCommit}/status`, payload: green},
+      {method: "GET", path: "/pulls/7", payload: open},
+      {method: "POST", path: "/pulls/7/merge", payload: {message: ""}},
+      {method: "GET", path: "/pulls/7", payload: merged}
+    ], 7)
+
+    assert.equal(failure, undefined, `the gated candidate must complete after success:\n${output}`)
+    assert.match(output, new RegExp(`gated at ${preparedCommit} and merged as ${mergeCommit}`, "u"))
+
+    const commands = commandsOf(context)
+    assert.ok(commands.some((line) => line.startsWith("POST ") && line.endsWith("/pulls/7/merge")), "the merge must go through the provider's normal endpoint")
+    assert.ok(ranCommand(commands, "npm publish"), "the finish step publishes the gated candidate")
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0", "my-pkg@1.0.1"])
+
+    const publishedSource = JSON.parse(git(context.work, ["show", "v1.0.1:package.json"]))
+
+    assert.equal(publishedSource.version, "1.0.1", "the published artifact must come from the exact tagged source")
+    assert.equal(originRef(context, "refs/heads/master"), mergeCommit, "the merge commit the provider reports must be the published source")
+    assert.equal(originRef(context, "refs/tags/v1.0.1^{commit}"), preparedCommit, "the tag must still name the gated candidate")
+  })
+})
+
+test("the shipped command refuses a head that moved after the gate read instead of re-deciding from stale evidence", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const green = providerGeneration(preparedCommit, [providerRow("TensorBuzz: Lint", "success"), providerRow("TensorBuzz: Tests", "success")])
+
+    const {failure, output} = runGateCli(context, [
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, preparedCommit, {mergeable: true})},
+      {method: "GET", path: `/commits/${preparedCommit}/status`, payload: green},
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, movedHead, {mergeable: true})}
+    ], 7)
+
+    assert.ok(failure, "a head that moved after the verdict must refuse the flow")
+    assert.match(output, new RegExp(`head moved from the gated head ${preparedCommit} to ${movedHead}`, "u"))
+    assertNoGateMutation(context, 7)
+  })
+})
+
+test("the shipped command refuses evidence reported for a commit other than the live head", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const {failure, output} = runGateCli(context, [
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, preparedCommit, {mergeable: true})},
+      {method: "GET", path: `/commits/${preparedCommit}/status`, payload: providerGeneration(movedHead, [
+        providerRow("TensorBuzz: Lint", "success"),
+        providerRow("TensorBuzz: Tests", "success")
+      ])},
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, preparedCommit, {mergeable: true})}
+    ], 7)
+
+    assert.ok(failure, "a verdict read for another commit must not authorize this source")
+    assert.match(output, new RegExp(`head moved from the gated head ${movedHead}`, "u"))
+    assertNoGateMutation(context, 7)
+  })
+})
+
+test("the shipped command refuses to publish a merged candidate whose merge rewrote the tagged source", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+
+    // A squash merge puts a new commit on master while the annotated tag still names the original candidate.
+    git(context.work, ["checkout", "-B", "squashed-merge-simulation", "master"])
+    git(context.work, ["cherry-pick", preparedCommit])
+    git(context.work, ["commit", "--amend", "-m", "squashed bump of the patch version"])
+    const squashedCommit = revParse(context.work, "HEAD")
+
+    assert.notEqual(squashedCommit, preparedCommit, "the simulated squash must be a different commit than the candidate")
+
+    git(context.work, ["push", "origin", `${squashedCommit}:refs/heads/master`])
+    git(context.work, ["checkout", "master"])
+
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const green = providerGeneration(preparedCommit, [providerRow("TensorBuzz: Lint", "success"), providerRow("TensorBuzz: Tests", "success")])
+    const mergedRead = {method: "GET", path: "/pulls/7", payload: providerPull(7, preparedCommit, {merged: true, mergeCommitSha: squashedCommit})}
+
+    const {failure, output} = runGateCli(context, [mergedRead, {method: "GET", path: `/commits/${preparedCommit}/status`, payload: green}, mergedRead], 7)
+
+    assert.ok(failure, "a merge that rewrote the tagged source must refuse publication")
+    assert.match(output, /rewrote the tagged source/u)
+    assertNoGateMutation(context, 7)
+    assert.equal(originRef(context, "refs/tags/v1.0.1^{commit}"), preparedCommit, "the tag must still name the candidate it was prepared for")
+  })
+})
+
+test("the shipped command fails closed when origin's tag has moved away from the gated commit", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+    const mergeCommit = simulateProviderMerge(context, preparedCommit)
+
+    git(context.origin, ["update-ref", "-d", "refs/tags/v1.0.1"])
+
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const green = providerGeneration(preparedCommit, [providerRow("TensorBuzz: Lint", "success"), providerRow("TensorBuzz: Tests", "success")])
+    const mergedRead = {method: "GET", path: "/pulls/7", payload: providerPull(7, preparedCommit, {merged: true, mergeCommitSha: mergeCommit})}
+
+    const {failure, output} = runGateCli(context, [mergedRead, {method: "GET", path: `/commits/${preparedCommit}/status`, payload: green}, mergedRead], 7)
+
+    assert.ok(failure, "a candidate tag that never reached origin must refuse publication")
+    assert.match(output, new RegExp(`origin carries v1\\.0\\.1 at nothing, not the gated commit ${preparedCommit}`, "u"))
+    assertNoGateMutation(context, 7)
+  })
+})
+test("the shipped command refuses a gate that declares a different repository than the checkout it runs in", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    prepareProtectedBump(context)
+    writeGateConfig(context, {repo: "another-repository"})
+    clearCommands(context)
+
+    const {failure, output} = runGateCli(context, [{method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})}], 7)
+
+    assert.ok(failure, "a gate for another repository must refuse before any provider read")
+    assert.match(output, /refusing to gate this release on another repository/u)
+    assertNoGateMutation(context, 7)
+    assert.equal(commandsOf(context).some((line) => line.startsWith("GET ") || line.startsWith("POST ")), false, "a mismatched gate must not read provider state")
+  })
+})
+
+test("the shipped command refuses a candidate that is not the latest release tag so a retry cannot select a different release", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    prepareProtectedBump(context)
+
+    // The pull request points at the older tagged commit while the latest tag names a different release.
+    const olderCandidate = revParse(context.origin, "master")
+    const pullRead = {method: "GET", path: "/pulls/7", payload: providerPull(7, olderCandidate, {merged: true, mergeCommitSha: olderCandidate})}
+
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const green = providerGeneration(olderCandidate, [providerRow("TensorBuzz: Lint", "success"), providerRow("TensorBuzz: Tests", "success")])
+
+    const {failure, output} = runGateCli(context, [pullRead, {method: "GET", path: `/commits/${olderCandidate}/status`, payload: green}, pullRead], 7)
+
+    assert.ok(failure, "a candidate that is not the latest tag must refuse")
+    assert.match(output, /gated candidate v1\.0\.0 is not the latest annotated release tag \(v1\.0\.1\)/u)
+    assertNoGateMutation(context, 7)
+  })
+})
+
+test("the shipped command documents the pull-request owner flow in CLI help without touching release state", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], gitignore: gateGitignore}, (context) => {
+    const result = runCli(context, {args: ["--help"]})
+
+    assert.equal(result.failure, undefined, `expected help to succeed:\n${result.output}`)
+    assert.match(result.output, /release-patch --finish-through-pr <pull request number>/u)
+    assertNoReleaseMutations(commandsOf(context))
   })
 })

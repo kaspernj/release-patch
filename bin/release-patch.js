@@ -4,6 +4,7 @@ import {existsSync, mkdtempSync, readFileSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join, resolve} from "node:path"
 import validateNpmPackageName from "validate-npm-package-name"
+import {createProviderClient, evaluateRequiredChecks, parseGateConfig} from "./ci-gate.js"
 
 // `preversion` runs before the version bump, and publish hooks run after the push.
 const releaseLifecycleScriptNames = ["version", "postversion"]
@@ -22,6 +23,7 @@ const helpText = `Usage:
   release-patch
   release-patch --resume
   release-patch --bump-branch [--branch <name>]
+  release-patch --finish-through-pr <pull request number>
   release-patch --reconcile-published X.Y.Z --expected-git-head <40-character lowercase SHA>
   release-patch --bootstrap-published X.Y.Z --expected-git-head <40-character lowercase SHA>
   release-patch --help`
@@ -76,7 +78,7 @@ function runCapture(command) {
 /** Matches an exact `vX.Y.Z` release tag with no pre-release or build metadata. */
 const releaseTagPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u
 
-/** @typedef {{help: boolean, resume: boolean, bumpBranch?: boolean, branch?: string, reconcilePublished?: string, bootstrapPublished?: string, expectedGitHead?: string}} CliMode */
+/** @typedef {{kind: string, help: boolean, resume: boolean, bumpBranch?: boolean, branch?: string, finishThroughPr?: number, reconcilePublished?: string, bootstrapPublished?: string, expectedGitHead?: string}} CliMode */
 
 /**
  * Parses the CLI invocation, accepting only the documented flags and rejecting anything else so a
@@ -87,13 +89,14 @@ const releaseTagPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u
 function parseCliArgs(argv) {
   const args = argv.slice(2)
 
-  if (args.length === 0) return {help: false, resume: false}
+  if (args.length === 0) return {kind: "normal", help: false, resume: false}
   const parser = cliModeParsers.get(args[0])
 
   if (parser !== undefined) return parser(args)
 
   throw new Error(
     `release-patch: unknown argument ${JSON.stringify(args[0])}. Supported modes are --resume, --bump-branch, ` +
+    "--finish-through-pr <pull request number>, " +
     "--reconcile-published X.Y.Z --expected-git-head <SHA>, and " +
     "--bootstrap-published X.Y.Z --expected-git-head <SHA>; run without flags for a normal patch release. " +
     "Reconcile consecutive published gaps by invoking each version separately with its own reviewed SHA."
@@ -105,7 +108,7 @@ function parseCliArgs(argv) {
  * @returns {CliMode} Help mode.
  */
 function parseHelpArgs(args) {
-  if (args.length === 1) return {help: true, resume: false}
+  if (args.length === 1) return {kind: "help", help: true, resume: false}
   throw new Error("release-patch: --help cannot be combined with another release mode or argument.")
 }
 
@@ -114,7 +117,7 @@ function parseHelpArgs(args) {
  * @returns {CliMode} Resume mode.
  */
 function parseResumeArgs(args) {
-  if (args.length === 1) return {help: false, resume: true}
+  if (args.length === 1) return {kind: "resume", help: false, resume: true}
   throw new Error("release-patch: --resume cannot be combined with another release mode or argument.")
 }
 
@@ -125,11 +128,11 @@ function parseResumeArgs(args) {
  * @returns {CliMode} Protected-default-branch bump mode.
  */
 function parseBumpBranchArgs(args) {
-  if (args.length === 1) return {help: false, resume: false, bumpBranch: true}
+  if (args.length === 1) return {kind: "bumpBranch", help: false, resume: false, bumpBranch: true}
 
   const branch = parseBumpBranchNameArg(args)
 
-  if (branch !== null) return {help: false, resume: false, bumpBranch: true, branch}
+  if (branch !== null) return {kind: "bumpBranch", help: false, resume: false, bumpBranch: true, branch}
 
   return throwInvalidBumpBranchArgs()
 }
@@ -145,6 +148,20 @@ function parseBumpBranchNameArg(args) {
 }
 
 /**
+ * Parses the pull-request owner flow. The number is required and must be a plain positive integer, so a
+ * typo cannot send the flow to a different pull request.
+ * @param {string[]} args CLI arguments beginning with --finish-through-pr.
+ * @returns {CliMode} Pull-request owner flow mode.
+ */
+function parseFinishThroughPrArgs(args) {
+  if (args.length !== 2 || !/^[1-9]\d*$/u.test(args[1])) {
+    throw new Error("release-patch: --finish-through-pr requires exactly one pull request number, for example `--finish-through-pr 238`.")
+  }
+
+  return {kind: "finishThroughPr", help: false, resume: false, finishThroughPr: Number(args[1])}
+}
+
+/**
  * @param {string[]} args CLI arguments beginning with --reconcile-published.
  * @returns {CliMode} Reconcile mode.
  */
@@ -153,6 +170,7 @@ function parseReconcileArgs(args) {
   if (parseReleaseTag(`v${args[1]}`) === null) throwInvalidReconcileArgs()
 
   return {
+    kind: "reconcilePublished",
     help: false,
     resume: false,
     reconcilePublished: args[1],
@@ -169,6 +187,7 @@ function parseBootstrapArgs(args) {
   if (parseReleaseTag(`v${args[1]}`) === null) throwInvalidBootstrapArgs()
 
   return {
+    kind: "bootstrapPublished",
     help: false,
     resume: false,
     bootstrapPublished: args[1],
@@ -181,6 +200,7 @@ const cliModeParsers = new Map([
   ["--help", parseHelpArgs],
   ["--resume", parseResumeArgs],
   ["--bump-branch", parseBumpBranchArgs],
+  ["--finish-through-pr", parseFinishThroughPrArgs],
   ["--reconcile-published", parseReconcileArgs],
   ["--bootstrap-published", parseBootstrapArgs]
 ])
@@ -1842,6 +1862,7 @@ function ensureResumePackageName(masterPackageName, taggedPackageName, releaseTa
 }
 
 /** @typedef {{callerDirectory: string, callerCheckout: {branch: string | null, head: string}, temporaryRoot?: string, taggedWorktree?: string}} ResumeContext */
+/** @typedef {{pushDefaultBranch: boolean}} FinishOptions */
 /** @typedef {"SIGINT" | "SIGTERM"} ResumeTerminationSignal */
 /** @typedef {{pendingSignal?: ResumeTerminationSignal, sigintHandler: () => void, sigtermHandler: () => void}} ResumeSignalDeferral */
 
@@ -1959,8 +1980,9 @@ function captureResumeError(action) {
 /**
  * Syncs and validates master, then runs the existing resume transaction inside the exact tag.
  * @param {ResumeContext} context Mutable resume paths and caller identity.
+ * @param {FinishOptions} options Finish controls.
  */
-function runIsolatedResume(context) {
+function runIsolatedResume(context, options) {
   ensureLatestMaster()
   const masterCommit = runCaptureArgs("git", ["rev-parse", "--verify", "HEAD"]).trim()
   const masterPackageJson = readValidatedPackageJson()
@@ -1985,7 +2007,7 @@ function runIsolatedResume(context) {
 
   const taggedPackageJson = readValidatedPackageJson()
   ensureResumePackageName(masterPackageJson.name, taggedPackageJson.name, release.tag)
-  runResume(taggedPackageJson, taggedPackageJson.name, release)
+  runResume(taggedPackageJson, taggedPackageJson.name, release, options)
 }
 
 /**
@@ -2005,15 +2027,17 @@ function finishResume(resumeError, cleanupError) {
 
 /**
  * Runs resume from an isolated detached worktree at the exact release tag, then restores the caller
- * checkout on both success and failure. Master remains the ref pushed atomically with the tag.
+ * checkout on both success and failure. Master remains the ref pushed atomically with the tag unless the
+ * caller's finish options say the default branch was advanced by a pull request merge instead.
+ * @param {FinishOptions} options Finish controls.
  */
-function runResumeMode() {
+function runResumeMode(options) {
   /** @type {ResumeContext} */
   const context = {callerDirectory: process.cwd(), callerCheckout: captureCallerCheckout()}
   const signalDeferral = deferResumeTerminationSignals()
 
   try {
-    const resumeError = captureResumeError(() => runIsolatedResume(context))
+    const resumeError = captureResumeError(() => runIsolatedResume(context, options))
     const cleanupError = cleanupResumeWorktree(context)
 
     finishResume(resumeError, cleanupError)
@@ -2026,12 +2050,14 @@ function runResumeMode() {
  * Resumes a tagged-but-unpublished release from an isolated worktree whose HEAD is the exact existing
  * annotated tag and whose package.json version matches it. It never bumps, commits or tags.
  * Already-published tags make resume a verified no-op; otherwise the dependency, build and dry-run
- * gates run, master/tag are pushed atomically, and the exact tagged version is published and verified.
+ * gates run, the validated refs are pushed when the finish step owns the default branch, and the exact
+ * tagged version is published and verified.
  * @param {{version?: string, scripts?: Record<string, string>}} packageJson The validated manifest.
  * @param {string} packageName The validated package name.
  * @param {{tag: string, version: {major: number, minor: number, patch: number}, masterCommit: string, tagCommit: string, tagObject: string} | null} latest The validated immutable resume objects.
+ * @param {FinishOptions} options Finish controls.
  */
-function runResume(packageJson, packageName, latest) {
+function runResume(packageJson, packageName, latest, options) {
   if (latest === null) {
     throw new Error(
       "release-patch: --resume needs an existing annotated vX.Y.Z release tag to publish, but none was found. " +
@@ -2048,7 +2074,7 @@ function runResume(packageJson, packageName, latest) {
   // refs (a no-op when already pushed) and confirm the published version, without republishing.
   if (lookupPublishedVersion(`${packageName}@${version}`).trim() !== "") {
     ensureResumeTreeMatchesTag(releaseTag, latest.tagCommit)
-    pushExactResumeRefs(latest)
+    pushExactFinishRefs(latest, options)
     verifyPublished(packageName, version)
 
     return
@@ -2063,9 +2089,22 @@ function runResume(packageJson, packageName, latest) {
   // never ship a tree the tag does not record.
   ensureResumeTreeMatchesTag(releaseTag, latest.tagCommit)
 
-  pushExactResumeRefs(latest)
+  pushExactFinishRefs(latest, options)
   ensureResumeTreeMatchesTag(releaseTag, latest.tagCommit)
   publishAndVerify(packageName, version, releaseTag)
+}
+
+/**
+ * Pushes the validated objects when the finish step owns the default branch, and skips the push when the
+ * default branch was advanced by the pull request merge instead. Object IDs as refspec sources still
+ * prevent concurrent local movement from changing what is sent.
+ * @param {{tag: string, masterCommit: string, tagObject: string}} release Validated immutable refs.
+ * @param {FinishOptions} options Finish controls.
+ */
+function pushExactFinishRefs(release, options) {
+  if (!options.pushDefaultBranch) return
+
+  pushExactResumeRefs(release)
 }
 
 /**
@@ -2221,34 +2260,336 @@ function runBumpBranchMode(packageJson, packageName, latest, requestedBranch) {
   runBumpBranchRelease(packageJson, packageName, deriveNextPatchVersion(latest.version), requestedBranch)
 }
 
-/** Runs the release, choosing a normal patch release, a protected-default-branch bump, or a resume based on the CLI arguments. */
-function main() {
-  const {help, resume, bumpBranch, branch, reconcilePublished, bootstrapPublished, expectedGitHead} = parseCliArgs(process.argv)
+/** @typedef {(url: string, init: {method: string, headers: Record<string, string>, body?: string}) => Promise<{status: number, payload: unknown}>} GateFetchImpl */
 
-  if (help) {
-    console.log(helpText)
+/**
+ * @param {string} text Provider response body.
+ * @returns {unknown} Parsed JSON, or the raw text when the provider did not answer JSON.
+ */
+function parseProviderJson(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}
+
+/** @type {GateFetchImpl} */
+const gateFetch = async (url, init) => {
+  const response = await fetch(url, init)
+
+  return {status: response.status, payload: parseProviderJson(await response.text())}
+}
+
+/**
+ * Reads the consumer's declared required-check matrix. The helper cannot know a repository's required
+ * checks without a declaration, because a missing context is only detectable against a declared one.
+ * @returns {unknown} Parsed `release-gate.json` from the package root.
+ */
+function readGateConfigFile() {
+  const gatePath = resolve(process.cwd(), "release-gate.json")
+
+  if (!existsSync(gatePath)) {
+    throw new Error(
+      "release-patch: the pull-request owner flow needs release-gate.json in the package root, declaring provider, " +
+      "host, owner, repo and the required contexts. Nothing was merged or published."
+    )
+  }
+
+  return JSON.parse(readFileSync(gatePath, "utf8"))
+}
+
+/**
+ * @param {string} pushUrl Origin's push URL.
+ * @returns {{host: string, owner: string, repo: string}} The checkout's repository identity.
+ */
+function originRepositoryIdentity(pushUrl) {
+  const match = /^(?:https:\/\/|ssh:\/\/git@|git@)([^/]+)(?:\/|:)([^/]+)\/([^/]+?)(?:\.git)?\/?$/u.exec(pushUrl)
+
+  if (match === null) {
+    throw new Error(
+      "release-patch: origin's push URL must identify one unambiguous host and owner/repository before the gate can " +
+      "read provider state; nothing was merged or published."
+    )
+  }
+
+  return {host: match[1], owner: match[2], repo: match[3]}
+}
+
+/**
+ * Refuses a gate that names a different repository than the checkout it runs in, so a verdict read from
+ * another project can never authorize this release.
+ * @param {{provider: string, host: string, owner: string, repo: string}} config Validated gate configuration.
+ */
+function ensureGateConfigMatchesOrigin(config) {
+  const identity = originRepositoryIdentity(originPushUrl())
+
+  if (identity.host !== config.host || identity.owner !== config.owner || identity.repo !== config.repo) {
+    throw new Error(
+      `release-patch: release-gate.json declares ${config.owner}/${config.repo} on ${config.host}, but this checkout's ` +
+      `origin is ${identity.owner}/${identity.repo} on ${identity.host}; refusing to gate this release on another ` +
+      "repository's checks. Nothing was merged or published."
+    )
+  }
+}
+
+/**
+ * Reads the provider bearer token from the environment. The value is never printed.
+ * @param {{tokenEnv: string}} config Validated gate configuration.
+ * @returns {string} Bearer token.
+ */
+function readGateToken(config) {
+  const token = (process.env[config.tokenEnv] ?? "").trim()
+
+  if (token === "") {
+    throw new Error(`release-patch: the pull-request owner flow needs a provider token in ${config.tokenEnv}; nothing was merged or published.`)
+  }
+
+  return token
+}
+
+/**
+ * Finds the annotated release tag whose commit is exactly the pull request head. A pull request is a
+ * release candidate only when a tag names that commit, so a retry cannot finish a different release.
+ * @param {string} headSha The pull request's exact live head commit.
+ * @returns {{tag: string, version: {major: number, minor: number, patch: number}, tagCommit: string}} The bound candidate.
+ */
+function findAnnotatedTagAtCommit(headSha) {
+  const matches = annotatedReleaseTags().filter((entry) => annotatedTagObjects(entry.tag).tagCommit === headSha)
+
+  if (matches.length === 0) {
+    throw new Error(
+      `release-patch: no annotated vX.Y.Z release tag peels to the pull request head ${headSha}, so this pull request ` +
+      "is not a tagged release candidate; nothing was merged or published."
+    )
+  }
+
+  if (matches.length > 1) {
+    throw new Error(
+      `release-patch: ${matches.length} annotated release tags peel to the pull request head ${headSha}; refusing to ` +
+      "choose which release this pull request belongs to; nothing was merged or published."
+    )
+  }
+
+  return {...matches[0], tagCommit: headSha}
+}
+
+/**
+ * @param {{merged: boolean, mergeCommitSha: string | null}} readback Merge readback.
+ * @param {number} prNumber Pull request number.
+ * @returns {string} The merge commit the provider reports.
+ */
+function ensureMergeCommitReported(readback, prNumber) {
+  if (readback.merged && readback.mergeCommitSha !== null) return readback.mergeCommitSha
+
+  throw new Error(
+    `release-patch: pull request ${prNumber} did not report a merge commit, so nothing was published. Re-read the ` +
+    "merge through the provider before finishing this release."
+  )
+}
+
+/**
+ * @param {string} commit Commit to test.
+ * @param {string} ancestorRef Ref that must contain it.
+ * @param {string} reason Diagnostic for the failed ancestry.
+ */
+function ensureAncestry(commit, ancestorRef, reason) {
+  if (gitSucceeds(["merge-base", "--is-ancestor", commit, ancestorRef])) return
+
+  throw new Error(`release-patch: ${reason}; nothing was published.`)
+}
+
+/**
+ * @param {{tag: string, tagCommit: string}} candidate Bound candidate.
+ */
+function ensureRemoteTagAtCommit(candidate) {
+  const tagRef = `refs/tags/${candidate.tag}^{}`
+  const remoteTagCommit = remoteRefObjects([tagRef]).get(tagRef)
+
+  if (remoteTagCommit === candidate.tagCommit) return
+
+  throw new Error(
+    `release-patch: origin carries ${candidate.tag} at ${remoteTagCommit ?? "nothing"}, not the gated commit ` +
+    `${candidate.tagCommit}; nothing was published.`
+  )
+}
+
+/**
+ * Proves the merge landed the gated source on the default branch and that the annotated tag still names
+ * that source. A merge that did not reach master, a squash or rebase that rewrote the tagged commit, or a
+ * readback whose head is not the gated commit all refuse before any publication.
+ * @param {{number: number, merged: boolean, mergeCommitSha: string | null, headSha: string | null}} readback Merge readback.
+ * @param {number} prNumber Pull request number.
+ * @param {string} gatedHeadSha Head the gate verdict covered.
+ * @param {{tag: string, tagCommit: string}} candidate Bound candidate.
+ */
+function ensureMergeReadback(readback, prNumber, gatedHeadSha, candidate) {
+  const mergeCommitSha = ensureMergeCommitReported(readback, prNumber)
+
+  if (readback.headSha === gatedHeadSha) {
+    runArgs("git", ["fetch", "--no-tags", "origin", "master"])
+
+    ensureAncestry(mergeCommitSha, "origin/master", `merge commit ${mergeCommitSha} is not an ancestor of origin/master, so the pull request did not land on the default branch`)
+    ensureAncestry(candidate.tagCommit, mergeCommitSha, `annotated ${candidate.tag} commit ${candidate.tagCommit} is not an ancestor of merge commit ${mergeCommitSha}; a squash or rebase merge rewrote the tagged source`)
+    ensureRemoteTagAtCommit(candidate)
+
     return
   }
 
-  // Refuse to run against a dirty tree before touching any branch, so stray edits can never leak into
-  // the release commit and `git checkout master` can never clobber uncommitted work.
-  ensureCleanWorkingTree()
+  throw new Error(
+    `release-patch: pull request ${prNumber} head is ${readback.headSha ?? "unreadable"} after the merge, not the gated ` +
+    `head ${gatedHeadSha}; the gate verdict does not cover this source, so nothing was published.`
+  )
+}
 
-  if (resume) {
-    runResumeMode()
-    return
+/** @typedef {ReturnType<typeof createProviderClient>} GateClient */
+
+/**
+ * @param {GateClient} client Provider client.
+ * @param {number} prNumber Pull request number.
+ * @returns {Promise<{number: number, state: string, merged: boolean, mergeable: boolean, headSha: string, mergeCommitSha: string | null}>} Verified pull request state.
+ */
+async function readVerifiedPullRequest(client, prNumber) {
+  const pull = await client.readPullRequest(prNumber)
+
+  if (pull.number !== prNumber) {
+    throw new Error(`release-patch: the provider returned pull request ${pull.number} for ${prNumber}; nothing was merged or published.`)
   }
 
-  if (bootstrapPublished !== undefined) {
-    runBootstrapMode(bootstrapPublished, /** @type {string} */ (expectedGitHead))
-    return
+  const headSha = pull.headSha
+
+  if (headSha === null) {
+    throw new Error(`release-patch: pull request ${prNumber} has no readable head commit; nothing was merged or published.`)
   }
 
-  runTagDerivedMode(reconcilePublished, expectedGitHead, bumpBranch, branch)
+  return {...pull, headSha}
+}
+
+/**
+ * @param {GateClient} client Provider client.
+ * @param {{requiredContexts: string[]}} config Validated gate configuration.
+ * @param {number} prNumber Pull request number.
+ * @param {string} headSha The pull request's exact live head.
+ * @returns {Promise<{passed: boolean, headSha: string, reasons: string[]}>} Gate verdict for that head.
+ */
+async function readGateVerdict(client, config, prNumber, headSha) {
+  const generation = await client.readStatuses(headSha)
+  const gate = evaluateRequiredChecks(generation.reportedSha, generation.rows, config.requiredContexts)
+
+  if (gate.passed) return gate
+
+  throw new Error(
+    `release-patch: the required-checks gate is not satisfied for pull request ${prNumber} at ${gate.headSha}: ` +
+    `${gate.reasons.join("; ")}. Nothing was merged or published.`
+  )
+}
+
+/**
+ * Merges through the provider's normal endpoint, refusing a head that moved after the gate read instead of
+ * re-deciding from stale evidence.
+ * @param {GateClient} client Provider client.
+ * @param {number} prNumber Pull request number.
+ * @param {string} gatedHeadSha Head the gate verdict covered.
+ */
+async function mergeCandidatePullRequest(client, prNumber, gatedHeadSha) {
+  const current = await client.readPullRequest(prNumber)
+
+  if (current.headSha !== gatedHeadSha) {
+    throw new Error(
+      `release-patch: pull request ${prNumber} head moved from the gated head ${gatedHeadSha} to ` +
+      `${current.headSha ?? "unreadable"}; the gate verdict does not cover this source, so nothing was merged or published.`
+    )
+  }
+
+  if (!current.mergeable) {
+    throw new Error(`release-patch: pull request ${prNumber} is not mergeable at ${gatedHeadSha}; nothing was merged or published.`)
+  }
+
+  await client.mergePullRequest(prNumber)
+}
+
+/**
+ * The finish step publishes the latest annotated tag, so the gated candidate must be that tag or the flow
+ * would publish a different release than the one it gated and merged.
+ * @param {{tag: string, version: {major: number, minor: number, patch: number}, tagCommit: string}} candidate Bound candidate.
+ */
+function ensureCandidateIsLatestTag(candidate) {
+  const latest = latestAnnotatedReleaseTag()
+
+  if (latest !== null && latest.tag === candidate.tag) return
+
+  throw new Error(
+    `release-patch: the gated candidate ${candidate.tag} is not the latest annotated release tag ` +
+    `(${latest === null ? "none found" : latest.tag}); the finish step would publish a different release, so nothing was published.`
+  )
+}
+
+/**
+ * Runs the owner flow for one candidate pull request: gate the complete required matrix at its exact live
+ * head, merge through the provider's normal endpoint, bind the merge readback to the tagged candidate, then
+ * finish exactly that tagged source. Every refusal happens before any mutation, and a retry re-reads
+ * provider state instead of reusing an earlier decision.
+ * @param {number} prNumber Candidate pull request number.
+ */
+async function runFinishThroughPrMode(prNumber) {
+  const config = parseGateConfig(readGateConfigFile())
+
+  ensureGateConfigMatchesOrigin(config)
+
+  const client = createProviderClient(config, gateFetch, readGateToken(config))
+  const pull = await readVerifiedPullRequest(client, prNumber)
+  const gate = await readGateVerdict(client, config, prNumber, pull.headSha)
+
+  fetchTags()
+
+  const candidate = findAnnotatedTagAtCommit(pull.headSha)
+
+  if (!pull.merged) await mergeCandidatePullRequest(client, prNumber, gate.headSha)
+
+  const readback = await client.readPullRequest(prNumber)
+
+  ensureMergeReadback(readback, prNumber, gate.headSha, candidate)
+  ensureCandidateIsLatestTag(candidate)
+
+  console.log(
+    `release-patch: pull request ${prNumber} is gated at ${gate.headSha} and merged as ${readback.mergeCommitSha}; ` +
+    `finishing exactly ${candidate.tag} from that merged source.`
+  )
+
+  runResumeMode({pushDefaultBranch: false})
+}
+
+/** @typedef {(mode: CliMode) => void | Promise<void>} CliModeRunner */
+
+/** @type {Map<string, CliModeRunner>} */
+const cliModeRunners = new Map([
+  ["help", () => { console.log(helpText) }],
+  ["normal", () => runTagDerivedMode(undefined, undefined, undefined, undefined)],
+  ["resume", () => runResumeMode({pushDefaultBranch: true})],
+  ["bumpBranch", (/** @type {CliMode} */ mode) => runTagDerivedMode(undefined, undefined, true, mode.branch)],
+  ["reconcilePublished", (/** @type {CliMode} */ mode) => runTagDerivedMode(mode.reconcilePublished, mode.expectedGitHead, undefined, undefined)],
+  ["bootstrapPublished", (/** @type {CliMode} */ mode) => runBootstrapMode(/** @type {string} */ (mode.bootstrapPublished), /** @type {string} */ (mode.expectedGitHead))],
+  ["finishThroughPr", (/** @type {CliMode} */ mode) => runFinishThroughPrMode(/** @type {number} */ (mode.finishThroughPr))]
+])
+
+/**
+ * Runs the parsed mode. The clean-tree preflight stays before every mode that can mutate release state, so
+ * stray edits can never leak into a release commit and a branch switch can never clobber uncommitted work.
+ * @param {string[]} argv The full `process.argv`.
+ */
+async function main(argv) {
+  const mode = parseCliArgs(argv)
+  const runner = cliModeRunners.get(mode.kind)
+
+  if (runner === undefined) throw new Error(`release-patch: no release runner for mode ${mode.kind}.`)
+
+  if (mode.kind !== "help") ensureCleanWorkingTree()
+
+  await runner(mode)
 }
 
 try {
-  main()
+  await main(process.argv)
 } catch (error) {
   process.exitCode = 1
   console.error(error instanceof Error ? error.message : String(error))

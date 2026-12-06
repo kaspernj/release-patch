@@ -65,9 +65,62 @@ release-patch --resume
 
 Merge the bump with a merge commit, not a squash or a rebase: the annotated tag names the prepared commit, and a rewritten merge leaves that commit outside `master` history, where `--resume` correctly refuses it.
 
-Merging and publishing are separate gates, and neither belongs to the helper. The helper reads no hosting-provider state, so the pull request may be merged only after that repository's required checks report a terminal success for the exact head being merged; a missing, pending, red, superseded or head-mismatched check set is not a pass, and a provider's `mergeable: true` says nothing about them. `--resume` then refuses to publish any source that is not already merged.
+Merging and publishing are separate gates. `--resume` refuses to publish any source that is not already merged, but it reads no hosting-provider state: the merge itself must be admitted by that repository's required checks reporting a terminal success for the exact head being merged, and a provider's `mergeable: true` says nothing about them. [Gating the merge and the finish on required checks](#gating-the-merge-and-the-finish-on-required-checks) runs both gates in one command.
 
 **Retrying is idempotent.** Rerunning the same `--bump-branch` invocation after the branch and tag already exist on origin reads back origin's exact branch head, annotated tag object and peeled commit, reports the prepared state, and mutates nothing — it never derives a second version, never moves a ref, and never publishes. It fails closed when origin's branch carries a different source than the tag, when the branch already exists at another commit, when the candidate version is already published, or when the tag's commit is already on `master` — in which case the correct next command is `--resume`. A push whose remote outcome is uncertain preserves the exact prepared commit and tag without force and directs the same invocation to be rerun after inspection.
+
+## Gating the merge and the finish on required checks
+
+`--finish-through-pr` is the owner flow for a protected default branch: it reads the candidate pull request's required-checks verdict at its exact live head, merges through the provider's normal endpoint only when that verdict passes, binds the merge readback to the tagged candidate, and then finishes exactly that merged source. One command, both gates.
+
+```sh
+release-patch --finish-through-pr 238
+```
+
+The mode needs `release-gate.json` in the package root, declaring the repository and the matrix the run is
+not allowed to pass without:
+
+```json
+{
+  "provider": "forgejo",
+  "host": "forgejo.example.test",
+  "owner": "diestoeckels",
+  "repo": "velocious",
+  "requiredContexts": ["TensorBuzz: Lint", "TensorBuzz: MariaDB (1/4)"],
+  "tokenEnv": "RELEASE_PATCH_GATE_TOKEN"
+}
+```
+
+`requiredContexts` must be non-empty: a missing required check is only detectable against a declared matrix,
+so an empty declaration refuses instead of guessing. The bearer token is read from `tokenEnv` (default
+`RELEASE_PATCH_GATE_TOKEN`) and is never printed.
+
+In order, and with no mutation before any of it succeeds:
+
+1. **The gate names this repository.** The declared host, owner and repo must equal the checkout's `origin`
+   push URL, so a verdict read from another project can never authorize this release.
+2. **The verdict is read at the exact live head.** Every declared context must have a newest row reporting a
+   terminal success for that commit. A provider's `mergeable: true` is never a verdict; a missing, pending,
+   failed or superseded row refuses, and so does a generation reported for a different commit. Rows are
+   reduced to the newest per context, so a superseded cohort sitting next to the generation that decided the
+   gate cannot be mistaken for the verdict. Contexts outside the declared matrix are judged too, so a matrix
+   that grew cannot pass on a partial tally.
+3. **The candidate is the tagged head.** Exactly one annotated `vX.Y.Z` release tag must peel to that head;
+   zero or several refuse.
+4. **The merge goes through the provider's normal endpoint.** The pull request is re-read first and refuses
+   if its head moved after the verdict; the merge body is the provider's own shape (`{"Do": "merge"}` for
+   Forgejo, `{"merge_method": "merge"}` for GitHub). No privileged or forced path exists in this mode.
+5. **The readback binds the publication to the gated source.** The reported merge commit must be an ancestor
+   of `origin/master`; the annotated tag's commit must be an ancestor of that merge commit, so a squash or
+   rebase that rewrote the tagged source refuses; `origin`'s tag ref must still peel to the gated commit;
+   and the candidate must be the latest annotated tag, so a stale retry can never finish a different release.
+6. **The finish publishes that exact tagged source.** It runs the same isolated detached-worktree
+   transaction as `--resume` — install, build, publish dry-run, the tree-must-still-match-the-tag guards,
+   publication and registry verification — and skips the default-branch push, because the merge already
+   advanced it.
+
+Nothing is cached between runs: every invocation re-reads the pull request and the current generation, so a
+retry acts on the state the provider holds now, never on an earlier decision.
 
 ## Bootstrapping an already-published no-tag package
 
@@ -178,7 +231,7 @@ You can also run it ad hoc without adding a script:
 npx release-patch
 ```
 
-When the repository's default branch is protected, prepare the bump on a release branch and finish it after its pull request merges — see [Releasing through a protected default branch](#releasing-through-a-protected-default-branch).
+When the repository's default branch is protected, prepare the bump on a release branch and finish it after its pull request merges — see [Releasing through a protected default branch](#releasing-through-a-protected-default-branch). `release-patch --finish-through-pr <number>` gates the merge and the finish on that repository's required checks in one command — see [Gating the merge and the finish on required checks](#gating-the-merge-and-the-finish-on-required-checks).
 
 ## Requirements
 
