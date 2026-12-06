@@ -1862,7 +1862,8 @@ function ensureResumePackageName(masterPackageName, taggedPackageName, releaseTa
 }
 
 /** @typedef {{callerDirectory: string, callerCheckout: {branch: string | null, head: string}, temporaryRoot?: string, taggedWorktree?: string}} ResumeContext */
-/** @typedef {{pushDefaultBranch: boolean}} FinishOptions */
+/** @typedef {{tag: string, version: {major: number, minor: number, patch: number}, tagCommit: string, tagObject: string}} GateCandidate */
+/** @typedef {{pushDefaultBranch: boolean, candidate?: GateCandidate}} FinishOptions */
 /** @typedef {"SIGINT" | "SIGTERM"} ResumeTerminationSignal */
 /** @typedef {{pendingSignal?: ResumeTerminationSignal, sigintHandler: () => void, sigtermHandler: () => void}} ResumeSignalDeferral */
 
@@ -1989,6 +1990,8 @@ function runIsolatedResume(context, options) {
   ensureNpmAuth()
   fetchTags()
 
+  if (options.candidate !== undefined) ensureGatedCandidateStillBound(options.candidate, "the finish worktree boundary")
+
   const latest = latestAnnotatedReleaseTag()
   const {tagCommit, tagObject} = resumeTagObjectsOnCurrentMaster(latest, masterCommit)
   const release = {
@@ -2091,6 +2094,9 @@ function runResume(packageJson, packageName, latest, options) {
 
   pushExactFinishRefs(latest, options)
   ensureResumeTreeMatchesTag(releaseTag, latest.tagCommit)
+
+  if (options.candidate !== undefined) ensureGatedCandidateStillBound(options.candidate, "the publication boundary")
+
   publishAndVerify(packageName, version, releaseTag)
 }
 
@@ -2352,7 +2358,7 @@ function readGateToken(config) {
  * Finds the annotated release tag whose commit is exactly the pull request head. A pull request is a
  * release candidate only when a tag names that commit, so a retry cannot finish a different release.
  * @param {string} headSha The pull request's exact live head commit.
- * @returns {{tag: string, version: {major: number, minor: number, patch: number}, tagCommit: string}} The bound candidate.
+ * @returns {GateCandidate} The bound candidate, including its immutable annotated tag object.
  */
 function findAnnotatedTagAtCommit(headSha) {
   const matches = annotatedReleaseTags().filter((entry) => annotatedTagObjects(entry.tag).tagCommit === headSha)
@@ -2371,7 +2377,7 @@ function findAnnotatedTagAtCommit(headSha) {
     )
   }
 
-  return {...matches[0], tagCommit: headSha}
+  return {...matches[0], tagCommit: headSha, tagObject: annotatedTagObjects(matches[0].tag).tagObject}
 }
 
 /**
@@ -2505,7 +2511,7 @@ async function mergeCandidatePullRequest(client, prNumber, gatedHeadSha) {
     throw new Error(`release-patch: pull request ${prNumber} is not mergeable at ${gatedHeadSha}; nothing was merged or published.`)
   }
 
-  await client.mergePullRequest(prNumber)
+  await client.mergePullRequest(prNumber, gatedHeadSha)
 }
 
 /**
@@ -2525,10 +2531,54 @@ function ensureCandidateIsLatestTag(candidate) {
 }
 
 /**
+ * @param {GateCandidate} candidate Candidate the gate admitted.
+ * @returns {boolean} Whether the tag now peels to a different object or commit than the gated one.
+ */
+function candidateTagMoved(candidate) {
+  const objects = annotatedTagObjects(candidate.tag)
+
+  return objects.tagCommit !== candidate.tagCommit || objects.tagObject !== candidate.tagObject
+}
+
+/**
+ * @param {GateCandidate} candidate Candidate the gate admitted.
+ * @param {{tag: string, version: {major: number, minor: number, patch: number}} | null} latest Release the finish now resolves.
+ * @returns {boolean} Whether the finish still resolves exactly the gated candidate.
+ */
+function candidateIsStillTheResolvedRelease(candidate, latest) {
+  if (latest === null || latest.tag !== candidate.tag) return false
+
+  return candidateTagMoved(candidate) === false
+}
+
+/**
+ * Re-proves the candidate the gate admitted at a later stage of the same transaction. The finish resolves
+ * the release it publishes from the tag set again, so a candidate superseded, moved or re-pointed between
+ * the gate and this point must stop the run rather than be replaced by whatever the tag set now names.
+ * @param {GateCandidate} candidate Candidate the gate admitted.
+ * @param {string} stage Stage the revalidation runs at.
+ */
+function ensureGatedCandidateStillBound(candidate, stage) {
+  const latest = latestAnnotatedReleaseTag()
+
+  if (candidateIsStillTheResolvedRelease(candidate, latest)) return
+
+  const resolved = latest === null ? "no annotated release tag" : latest.tag
+
+  throw new Error(
+    `release-patch: the gated candidate ${candidate.tag} at commit ${candidate.tagCommit} with tag object ${candidate.tagObject} ` +
+    `is no longer the release resolved at ${stage} (${resolved}); nothing was published.`
+  )
+}
+
+/**
  * Runs the owner flow for one candidate pull request: gate the complete required matrix at its exact live
- * head, merge through the provider's normal endpoint, bind the merge readback to the tagged candidate, then
- * finish exactly that tagged source. Every refusal happens before any mutation, and a retry re-reads
- * provider state instead of reusing an earlier decision.
+ * head, merge through the provider's normal endpoint with that same head pinned in the request, bind the
+ * merge readback to the tagged candidate, then finish exactly that tagged source. The candidate object the
+ * gate admitted is carried through the finish transaction and re-proved at the worktree boundary and at
+ * the publication boundary, so a candidate superseded inside the run cannot be swapped for a newer release.
+ * Every refusal happens before any mutation, and a retry re-reads provider state instead of reusing an
+ * earlier decision.
  * @param {number} prNumber Candidate pull request number.
  */
 async function runFinishThroughPrMode(prNumber) {
@@ -2556,7 +2606,7 @@ async function runFinishThroughPrMode(prNumber) {
     `finishing exactly ${candidate.tag} from that merged source.`
   )
 
-  runResumeMode({pushDefaultBranch: false})
+  runResumeMode({pushDefaultBranch: false, candidate})
 }
 
 /** @typedef {(mode: CliMode) => void | Promise<void>} CliModeRunner */
