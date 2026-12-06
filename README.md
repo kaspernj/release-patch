@@ -99,25 +99,36 @@ In order, and with no mutation before any of it succeeds:
 
 1. **The gate names this repository.** The declared host, owner and repo must equal the checkout's `origin`
    push URL, so a verdict read from another project can never authorize this release.
-2. **The verdict is read at the exact live head.** Every declared context must have a newest row reporting a
-   terminal success for that commit. A provider's `mergeable: true` is never a verdict; a missing, pending,
-   failed or superseded row refuses, and so does a generation reported for a different commit. Rows are
-   reduced to the newest per context, so a superseded cohort sitting next to the generation that decided the
-   gate cannot be mistaken for the verdict. Contexts outside the declared matrix are judged too, so a matrix
-   that grew cannot pass on a partial tally.
+2. **The verdict is one current generation covering the declared matrix.** Every declared context must have a
+   newest row reporting a terminal success for that commit, and that row must belong to the single current
+   generation the provider reported for the commit. A provider's `mergeable: true` is never a verdict; a
+   missing, pending, failed or superseded row refuses, and so does a generation reported for a different
+   commit. Rows are reduced to the newest per context, so a superseded cohort sitting next to the generation
+   that decided the gate cannot be mistaken for the verdict, and a partial replacement generation cannot pass
+   by inheriting the older generation's green rows. The generation identity comes from evidence the provider
+   already publishes: every lane of one build generation links to the same generation page, so a row's target
+   link with its query stripped is its generation, and a row the provider posted with no target link is judged
+   on its own for the exact commit. Contexts outside the declared matrix are judged too, so a matrix that grew
+   cannot pass on a partial tally.
 3. **The candidate is the tagged head.** Exactly one annotated `vX.Y.Z` release tag must peel to that head;
-   zero or several refuse.
-4. **The merge goes through the provider's normal endpoint.** The pull request is re-read first and refuses
-   if its head moved after the verdict; the merge body is the provider's own shape (`{"Do": "merge"}` for
-   Forgejo, `{"merge_method": "merge"}` for GitHub). No privileged or forced path exists in this mode.
+   zero or several refuse. The candidate — tag, version, tagged commit and tag object — is carried through the
+   finish transaction and re-proved at the finish worktree boundary and again immediately before publication,
+   so a candidate superseded or moved while the finish runs stops the run with nothing published.
+4. **The merge goes through the provider's normal endpoint, pinned to the gated head.** The pull request is
+   re-read first and refuses if its head moved after the verdict, and the merge request itself carries the
+   gated head — `{"Do": "merge", "head_commit_id": "<gated head>"}` for Forgejo,
+   `{"merge_method": "merge", "commit_id": "<gated head>"}` for GitHub — so the provider decides at the moment
+   of the merge rather than on an earlier read: a head that moves between the last read and the merge request
+   is refused by the provider instead of merged. No privileged or forced path exists in this mode.
 5. **The readback binds the publication to the gated source.** The reported merge commit must be an ancestor
    of `origin/master`; the annotated tag's commit must be an ancestor of that merge commit, so a squash or
    rebase that rewrote the tagged source refuses; `origin`'s tag ref must still peel to the gated commit;
-   and the candidate must be the latest annotated tag, so a stale retry can never finish a different release.
+   and the candidate must still be the latest annotated tag carrying the tag object the gate read, so a stale
+   retry can never finish a different release.
 6. **The finish publishes that exact tagged source.** It runs the same isolated detached-worktree
    transaction as `--resume` — install, build, publish dry-run, the tree-must-still-match-the-tag guards,
-   publication and registry verification — and skips the default-branch push, because the merge already
-   advanced it.
+   publication and registry verification — with the gated candidate re-proved at both boundaries, and skips the
+   default-branch push, because the merge already advanced it.
 
 Nothing is cached between runs: every invocation re-reads the pull request and the current generation, so a
 retry acts on the state the provider holds now, never on an earlier decision.

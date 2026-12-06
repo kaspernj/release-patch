@@ -9,7 +9,7 @@
 /** @typedef {{status: number, payload: unknown}} ProviderResponse */
 /** @typedef {(url: string, init: {method: string, headers: Record<string, string>, body?: string}) => Promise<ProviderResponse>} FetchImpl */
 /** @typedef {{number: number, state: string, merged: boolean, mergeable: boolean, headSha: string | null, mergeCommitSha: string | null}} PullRequestState */
-/** @typedef {{context: string, status: string, description: string, generationTime: string}} CheckRow */
+/** @typedef {{context: string, status: string, description: string, generationTime: string, generationId: string | null}} CheckRow */
 /** @typedef {{passed: boolean, headSha: string, reasons: string[]}} GateVerdict */
 /** @typedef {{reportedSha: string, rows: CheckRow[]}} CheckGeneration */
 
@@ -122,6 +122,20 @@ function parsePullRequestState(payload, number) {
 }
 
 /**
+ * The generation a row was posted by, read from the row's own target link: every lane of one build
+ * generation links to the same generation page and differs only in its query parameters. A row the
+ * provider posted without a target link carries no generation identity and is judged on its own for the
+ * exact commit.
+ * @param {string} targetUrl Row target link.
+ * @returns {string | null} Generation identity, or null when the row carries none.
+ */
+function generationIdOf(targetUrl) {
+  const identity = targetUrl.split("?")[0].trim()
+
+  return identity === "" ? null : identity
+}
+
+/**
  * Reads one status row. Forgejo rows carry `status` and leave `state` null while GitHub rows carry
  * `state`, so both shapes are accepted without assuming which provider answered.
  * @param {unknown} raw Row payload.
@@ -134,7 +148,8 @@ function parseCheckRow(raw) {
     context: gateText(row.context),
     status: (gateText(row.status) || gateText(row.state)).toLowerCase(),
     description: gateText(row.description),
-    generationTime: gateText(row.created_at) || gateText(row.updated_at)
+    generationTime: gateText(row.created_at) || gateText(row.updated_at),
+    generationId: generationIdOf(gateText(row.target_url))
   }
 }
 
@@ -155,6 +170,32 @@ function newestRowPerContext(rows) {
   }
 
   return [...newest.values()]
+}
+
+/**
+ * The generation a verdict must come from: the newest generation the provider reported for this commit.
+ * @param {CheckRow[]} rows Rows read for one commit.
+ * @returns {string | null} Current generation identity, or null when no reported row carries one.
+ */
+function currentGenerationId(rows) {
+  const identified = rows.filter((row) => row.generationId !== null)
+
+  if (identified.length === 0) return null
+
+  return identified.reduce((newest, row) => (row.generationTime >= newest.generationTime ? row : newest)).generationId
+}
+
+/**
+ * A row left behind by an older generation is not evidence about the current one: on the same commit, a
+ * partial replacement generation would otherwise pass on the previous generation's green rows.
+ * @param {CheckRow} row Newest row for a context.
+ * @param {string | null} currentGeneration Generation the verdict must come from.
+ * @returns {string | null} Refusal reason, or null when the row belongs to that generation.
+ */
+function generationReason(row, currentGeneration) {
+  if (row.generationId === null || row.generationId === currentGeneration) return null
+
+  return `context ${JSON.stringify(row.context)} reports generation ${row.generationId}, not the current generation ${currentGeneration}`
 }
 
 /**
@@ -181,10 +222,13 @@ function rowReason(row, label) {
 
 /**
  * @param {CheckRow[]} newest Newest row per context.
+ * @param {string | null} currentGeneration Generation the verdict must come from.
  * @returns {string[]} Reasons from the rows the provider reported.
  */
-function reportedRowReasons(newest) {
-  return newest.map((row) => rowReason(row, `context ${JSON.stringify(row.context)}`)).filter((reason) => reason !== null)
+function reportedRowReasons(newest, currentGeneration) {
+  return newest
+    .flatMap((row) => [rowReason(row, `context ${JSON.stringify(row.context)}`), generationReason(row, currentGeneration)])
+    .filter((reason) => reason !== null)
 }
 
 /**
@@ -201,8 +245,9 @@ function missingContextReasons(newest, requiredContexts) {
 /**
  * Judges the current generation for the exact live head. A provider's `mergeable` flag is never a verdict:
  * every declared required context must have a newest row reporting a terminal success for this exact
- * commit, and a missing, pending, failed, superseded or head-mismatched row refuses. Contexts outside the
- * declared matrix are still judged, so a matrix that grew cannot pass on a partial tally.
+ * commit, and that row must belong to the single current generation the provider reported for the commit.
+ * A missing, pending, failed, superseded, generation-inherited or head-mismatched row refuses. Contexts
+ * outside the declared matrix are still judged, so a matrix that grew cannot pass on a partial tally.
  * @param {string} reportedSha Commit the provider reported the rows for.
  * @param {CheckRow[]} rows Rows read for that commit.
  * @param {string[]} requiredContexts Declared required matrix.
@@ -214,7 +259,7 @@ export function evaluateRequiredChecks(reportedSha, rows, requiredContexts) {
   }
 
   const newest = newestRowPerContext(rows)
-  const reasons = [...reportedRowReasons(newest), ...missingContextReasons(newest, requiredContexts)]
+  const reasons = [...reportedRowReasons(newest, currentGenerationId(rows)), ...missingContextReasons(newest, requiredContexts)]
 
   return {passed: reasons.length === 0, headSha: reportedSha, reasons}
 }
@@ -226,7 +271,7 @@ export function evaluateRequiredChecks(reportedSha, rows, requiredContexts) {
  * @param {GateConfig} config Validated configuration.
  * @param {FetchImpl} fetchImpl HTTP implementation.
  * @param {string} token Bearer token.
- * @returns {{readPullRequest: (number: number) => Promise<PullRequestState>, readStatuses: (sha: string) => Promise<CheckGeneration>, mergePullRequest: (number: number) => Promise<void>}} Provider client.
+ * @returns {{readPullRequest: (number: number) => Promise<PullRequestState>, readStatuses: (sha: string) => Promise<CheckGeneration>, mergePullRequest: (number: number, gatedHeadSha: string) => Promise<void>}} Provider client.
  */
 export function createProviderClient(config, fetchImpl, token) {
   const base = providerApiBase(config)
@@ -286,16 +331,23 @@ export function createProviderClient(config, fetchImpl, token) {
   }
 
   /**
+   * Merges through the provider's normal endpoint with the gated commit pinned in the request body, so the
+   * provider decides at the moment of the merge rather than on an earlier read: a head that moved between
+   * the last read and this request is refused by the provider instead of merged.
    * @param {number} number Pull request number.
+   * @param {string} gatedHeadSha Head the gate verdict covered.
    */
-  async function mergePullRequest(number) {
-    const body = config.provider === "github" ? {merge_method: "merge"} : {Do: "merge"}
+  async function mergePullRequest(number, gatedHeadSha) {
+    const body = config.provider === "github"
+      ? {merge_method: "merge", commit_id: gatedHeadSha}
+      : {Do: "merge", head_commit_id: gatedHeadSha}
+
     const response = await call("POST", `/pulls/${number}/merge`, body)
 
     if (response.status !== 200) {
       throw new Error(
-        `release-patch: the provider refused the normal merge of pull request ${number} (HTTP ${response.status}); ` +
-        "nothing was published."
+        `release-patch: the provider refused the normal merge of pull request ${number} at ${gatedHeadSha} ` +
+        `(HTTP ${response.status}); nothing was published.`
       )
     }
   }
