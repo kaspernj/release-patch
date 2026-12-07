@@ -140,6 +140,39 @@ In order, and with no mutation before any of it succeeds:
 Nothing is cached between runs: every invocation re-reads the pull request and the current generation, so a
 retry acts on the state the provider holds now, never on an earlier decision.
 
+## Retiring a rejected candidate and cutting a fresh one
+
+A bump can be prepared, repaired and finally rejected without ever publishing: the annotated tag exists, npm
+has never held the version, and its bump branch now carries different source than the tag. Every other mode
+refuses that state on purpose — `--bump-branch` treats the unpublished tag as the candidate an earlier run
+prepared and refuses to derive a second version, and `--finish-through-pr` publishes only a tag that peels to
+the pull request's live head. `--retire-candidate` is the successor that state needs:
+
+```sh
+release-patch --retire-candidate 248
+```
+
+It reads the candidate the way the other tag-derived modes do — synced `master`, validated manifest, origin's
+authoritative tag set — and the candidate is the latest annotated `vX.Y.Z` tag. Every guard refuses before any
+mutation:
+
+- **The version is absent from npm.** A version npm holds is a shipped release, not a rejected candidate, and
+  retiring it would rewrite the record of what was published.
+- **The tagged commit never reached `master`.** If it did, the bump pull request merged and `--resume` is the
+  finish step; preparing a fresh candidate there would race a release already in the default branch.
+- **The pull request is unmerged and is the candidate's own bump pull request** (`release/v<version>`). A
+  merged pull request, or one whose head branch carries different source, is not evidence about this tag.
+- **The tag has not moved on origin while the provider read ran.** The annotated tag object and its peeled
+  commit are read before the provider call and re-read from `origin` after it, so a candidate somebody else is
+  acting on stops the run instead of being retired under it.
+
+Then it prepares the next patch as a fresh immutable candidate exactly as `--bump-branch` does: its own commit,
+its own annotated tag, one atomic push to its own `release/v<new version>` branch, never the default branch,
+nothing published. The retired tag and commit stay exactly where they are and that version number is never
+published again. The fresh candidate is finished only by its own pull request through `--finish-through-pr`, so
+its own required checks at its own exact head gate its merge and its publication — a retired candidate can
+never authorize a release.
+
 ## Bootstrapping an already-published no-tag package
 
 Use this one-time mode when a package is already published on npm but its repository has never had a
@@ -249,7 +282,7 @@ You can also run it ad hoc without adding a script:
 npx release-patch
 ```
 
-When the repository's default branch is protected, prepare the bump on a release branch and finish it after its pull request merges — see [Releasing through a protected default branch](#releasing-through-a-protected-default-branch). `release-patch --finish-through-pr <number>` gates the merge and the finish on that repository's required checks in one command — see [Gating the merge and the finish on required checks](#gating-the-merge-and-the-finish-on-required-checks).
+When the repository's default branch is protected, prepare the bump on a release branch and finish it after its pull request merges — see [Releasing through a protected default branch](#releasing-through-a-protected-default-branch). `release-patch --finish-through-pr <number>` gates the merge and the finish on that repository's required checks in one command — see [Gating the merge and the finish on required checks](#gating-the-merge-and-the-finish-on-required-checks). When a prepared candidate was rejected and never published, `release-patch --retire-candidate <number>` leaves it exactly as recorded and cuts a fresh candidate — see [Retiring a rejected candidate and cutting a fresh one](#retiring-a-rejected-candidate-and-cutting-a-fresh-one).
 
 ## Requirements
 
