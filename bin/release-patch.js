@@ -2306,11 +2306,15 @@ function readGateConfigFile() {
 }
 
 /**
+ * The checkout's repository identity is host, owner and repository — never the transport endpoint. The same
+ * repository is reached over SSH on any port and over HTTPS, and the gate then reads verdicts from the
+ * provider's API host, so userinfo and the port are captured separately and normalized out of the host.
+ * Declaring a transport port in release-gate.json would break those reads instead of fixing them.
  * @param {string} pushUrl Origin's push URL.
  * @returns {{host: string, owner: string, repo: string}} The checkout's repository identity.
  */
 function originRepositoryIdentity(pushUrl) {
-  const match = /^(?:https:\/\/|ssh:\/\/git@|git@)([^/]+)(?:\/|:)([^/]+)\/([^/]+?)(?:\.git)?\/?$/u.exec(pushUrl)
+  const match = /^(?:(?:https?:\/\/|ssh:\/\/)(?:[^@/]+@)?|[^@/]+@)([^/:]+)(?::\d+)?[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/u.exec(pushUrl)
 
   if (match === null) {
     throw new Error(

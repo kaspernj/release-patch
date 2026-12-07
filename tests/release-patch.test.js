@@ -3380,6 +3380,93 @@ test("the shipped command refuses a gate that declares a different repository th
   })
 })
 
+test("the gate identity normalizes the transport port and userinfo out of the host, so the canonical SSH remote and its HTTPS form name one repository", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    prepareProtectedBump(context)
+    writeGateConfig(context, {host: "gate-host.test"})
+    clearCommands(context)
+
+    const sshRun = runGateCli(context, [{method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})}], 7, {
+      GIT_ORIGIN_URL: `ssh://git@${gateIdentity.host}:2223/${gateIdentity.owner}/${gateIdentity.repo}.git`
+    })
+    const httpsRun = runGateCli(context, [{method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})}], 7, {
+      GIT_ORIGIN_URL: `https://${gateIdentity.host}/${gateIdentity.owner}/${gateIdentity.repo}.git`
+    })
+
+    assert.ok(sshRun.failure && httpsRun.failure, "a gate for another host must still refuse")
+    assert.equal(sshRun.output, httpsRun.output, "the transport port must not change the repository identity")
+    assert.match(sshRun.output, new RegExp(`origin is ${gateIdentity.owner}/${gateIdentity.repo} on ${gateIdentity.host}`, "u"))
+    assert.equal(sshRun.output.includes(":2223"), false, "the port is the transport endpoint, not repository identity")
+    assert.equal(commandsOf(context).some((line) => line.startsWith("GET ") || line.startsWith("POST ")), false, "a mismatched gate must not read provider state")
+  })
+})
+
+test("the shipped gate reads provider state for the canonical SSH remote with a transport port and still pins the merge to the gated head", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const baselineCommit = revParse(context.origin, "master")
+    const preparedCommit = prepareProtectedBump(context)
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const open = providerPull(7, preparedCommit, {mergeable: true})
+    const green = providerGeneration(preparedCommit, [providerRow("TensorBuzz: Lint", "success"), providerRow("TensorBuzz: Tests", "success")])
+
+    const {failure, output} = runGateCli(context, [
+      {method: "GET", path: "/pulls/7", payload: open},
+      {method: "GET", path: `/commits/${preparedCommit}/status`, payload: green},
+      {method: "GET", path: "/pulls/7", payload: open},
+      {
+        method: "POST",
+        path: "/pulls/7/merge",
+        status: 409,
+        payload: {message: "head_commit_id does not match the current head of the pull request"}
+      }
+    ], 7, {GIT_ORIGIN_URL: `ssh://git@${gateIdentity.host}:2223/${gateIdentity.owner}/${gateIdentity.repo}.git`})
+
+    assert.ok(failure, "the run must reach the provider instead of stopping at the identity check")
+    assert.match(output, new RegExp(`refused the normal merge of pull request 7 at ${preparedCommit}`, "u"))
+
+    const commands = commandsOf(context)
+    assert.ok(
+      commands.some((line) => line.startsWith("GET ") && line.includes(`/commits/${preparedCommit}/status`)),
+      "a canonical SSH checkout on a transport port must be allowed to read the verdict for its own repository"
+    )
+    const mergeCall = commands.find((line) => line.includes("/pulls/7/merge"))
+
+    assert.ok(mergeCall, "the merge request must carry the gated head")
+    assert.match(mergeCall, new RegExp(`"head_commit_id":"${preparedCommit}"`, "u"))
+    assert.equal(ranCommand(commands, "npm publish"), false, "a refused merge must not publish")
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+    assert.equal(originRef(context, "refs/heads/master"), baselineCommit, "the protected default branch must not move")
+  })
+})
+
+test("a remote carrying a transport port still refuses a different host, owner or repository before any provider read", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    prepareProtectedBump(context)
+    writeGateConfig(context)
+
+    const mismatches = [
+      {label: "host", url: `ssh://git@other.test:2223/${gateIdentity.owner}/${gateIdentity.repo}.git`},
+      {label: "owner", url: `ssh://git@${gateIdentity.host}:2223/other-owner/${gateIdentity.repo}.git`},
+      {label: "repository", url: `ssh://git@${gateIdentity.host}:2223/${gateIdentity.owner}/another-repository.git`}
+    ]
+
+    for (const mismatch of mismatches) {
+      clearCommands(context)
+
+      const {failure, output} = runGateCli(context, [{method: "GET", path: "/pulls/7", payload: providerPull(7, gateHead, {mergeable: true})}], 7, {
+        GIT_ORIGIN_URL: mismatch.url
+      })
+
+      assert.ok(failure, `a gate for another ${mismatch.label} must refuse before any provider read`)
+      assert.match(output, /refusing to gate this release on another repository/u)
+      assertNoGateMutation(context, 7)
+      assert.equal(commandsOf(context).some((line) => line.startsWith("GET ") || line.startsWith("POST ")), false, `a mismatched ${mismatch.label} must not read provider state`)
+    }
+  })
+})
+
 test("the shipped command refuses a candidate that is not the latest release tag so a retry cannot select a different release", () => {
   withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
     prepareProtectedBump(context)
