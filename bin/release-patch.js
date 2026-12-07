@@ -378,85 +378,168 @@ function ensureCleanWorkingTree() {
 // refuses to print — are the only place a configured credential can be recognised.
 const npmConfigPathKeys = ["userconfig", "globalconfig"]
 
-/** Matches an npmrc line that configures a registry credential, with or without a registry prefix. */
-const npmAuthTokenConfigLine = /^\s*(?:\/\/\S+\s*:\s*)?_auth(?:Token)?\s*=\s*\S/u
+/** Matches an npmrc credential line, capturing the registry it is scoped to; a global entry captures none. */
+const npmAuthTokenConfigLine = /^\s*(?:\/\/(\S+)\/:\s*)?_auth(?:Token)?\s*=\s*\S/u
+
+/** Environment variables the release reads a registry credential from. */
+const npmTokenEnvironmentNames = ["NPM_TOKEN", "NODE_AUTH_TOKEN"]
+
+/** Stands for a credential npm's config files configure without a registry scope. */
+const npmGlobalAuthKey = "*"
 
 /**
- * Reports whether the environment carries a registry credential in `NODE_AUTH_TOKEN`, the variable
- * npm's registry client reads. Only presence is reported: a token value is never returned or printed.
- * @returns {boolean} Whether `NODE_AUTH_TOKEN` carries a credential.
+ * @param {string} key An npm config key.
+ * @returns {string} The value npm reports for it, or an empty string when npm reports none.
  */
-function npmEnvironmentCarriesNodeAuthToken() {
-  return (process.env.NODE_AUTH_TOKEN ?? "").trim() !== ""
-}
-
-/**
- * Reports whether npm's own config files configure a registry credential. The path is asked from npm
- * so the scan follows exactly the files publication will read; a path npm cannot report is treated as
- * absent rather than guessed, and only the key is inspected — never the value.
- * @returns {boolean} Whether an npm config file configures a credential.
- */
-function npmConfigFilesConfigureAuthToken() {
-  return npmConfigPathKeys.some((key) => npmConfigFileConfiguresAuthToken(key))
-}
-
-/**
- * @param {string} key npm's config-path key (`userconfig` or `globalconfig`).
- * @returns {boolean} Whether that npm config file configures a registry credential.
- */
-function npmConfigFileConfiguresAuthToken(key) {
-  const path = npmConfigPath(key)
-
-  if (path === "") return false
-
+function npmConfigValue(key) {
   try {
-    return readFileSync(path, "utf8").split("\n").some((line) => npmAuthTokenConfigLine.test(line))
-  } catch {
-    return false
-  }
-}
+    const value = runCaptureArgs("npm", ["config", "get", key]).trim()
 
-/**
- * @param {string} key npm's config-path key.
- * @returns {string} The path npm reports for that key, or an empty string when it reports none.
- */
-function npmConfigPath(key) {
-  try {
-    return runCaptureArgs("npm", ["config", "get", key]).trim()
+    return value === "undefined" ? "" : value
   } catch {
     return ""
   }
 }
 
 /**
- * @returns {boolean} Whether npm can already authenticate with a credential of its own: one in a config
- * file it will read, or the token environment variable its registry client reads.
+ * @param {string} pathKey npm's config-path key (`userconfig` or `globalconfig`).
+ * @returns {string} That file's contents, or an empty string when npm reports no readable path.
  */
-function npmHasOwnCredential() {
-  return npmConfigFilesConfigureAuthToken() || npmEnvironmentCarriesNodeAuthToken()
+function npmConfigFileContents(pathKey) {
+  try {
+    return readFileSync(npmConfigValue(pathKey), "utf8")
+  } catch {
+    return ""
+  }
 }
 
 /**
- * @returns {boolean} Whether any registry credential is available, counting the CI-convention
- * `NPM_TOKEN` that npm does not read until it is adopted below.
+ * Collects the registries npm's own config files already carry a credential for. Only each line's key is
+ * read; a configured value is never returned, printed or copied anywhere.
+ * @returns {Set<string>} The registry keys with a configured credential, plus the global sentinel.
+ */
+function npmConfiguredAuthRegistryKeys() {
+  const keys = new Set()
+
+  for (const pathKey of npmConfigPathKeys) addNpmConfigAuthKeys(keys, pathKey)
+
+  return keys
+}
+
+/**
+ * @param {Set<string>} keys The set to add to.
+ * @param {string} pathKey npm's config-path key.
+ */
+function addNpmConfigAuthKeys(keys, pathKey) {
+  for (const line of npmConfigFileContents(pathKey).split("\n")) {
+    const key = npmAuthTokenConfigKey(line)
+    if (key !== "") keys.add(key)
+  }
+}
+
+/**
+ * @param {string} line One line of an npm config file.
+ * @returns {string} The registry key its credential applies to, the global sentinel for an unscoped
+ * credential, or an empty string when the line configures no credential.
+ */
+function npmAuthTokenConfigKey(line) {
+  const match = npmAuthTokenConfigLine.exec(line)
+
+  if (match === null) return ""
+
+  return match[1] === undefined ? npmGlobalAuthKey : `//${match[1]}/`
+}
+
+/**
+ * Normalises a registry URL to the key npm scopes a per-registry credential under (`//host/path/`), the
+ * same nerf-darted form an npmrc `_authToken` entry uses.
+ * @param {string} registryUrl The registry URL.
+ * @returns {string} The key in npm's own form.
+ */
+function npmRegistryAuthKey(registryUrl) {
+  const parsed = new URL(registryUrl)
+  const path = parsed.pathname.endsWith("/") ? parsed.pathname : `${parsed.pathname}/`
+
+  return `//${parsed.host}${path}`
+}
+
+/**
+ * Asks npm which registry it will publish this package to, honouring a scoped `@scope:registry` setting
+ * the same way npm does.
+ * @param {string} packageName The validated package name.
+ * @returns {string} The registry URL npm selects for the publication.
+ */
+function npmPublishRegistry(packageName) {
+  const scope = packageName.startsWith("@") ? packageName.slice(0, packageName.indexOf("/")) : ""
+  const scopedRegistry = scope === "" ? "" : npmConfigValue(`${scope}:registry`)
+
+  return scopedRegistry === "" ? npmConfigValue("registry") : scopedRegistry
+}
+
+/**
+ * @param {string} packageName The validated package name.
+ * @returns {string} The key of the selected publish registry, or an empty string when npm reports no
+ * registry that can be parsed.
+ */
+function npmPublishAuthKey(packageName) {
+  try {
+    const registry = npmPublishRegistry(packageName)
+
+    return registry === "" ? "" : npmRegistryAuthKey(registry)
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * The registry credential the environment offers, or undefined when it offers none. The value is handed
+ * to npm's own configuration only — never logged, written to a file or placed on a command line.
+ * @returns {string | undefined} The token, or undefined when neither variable carries one.
+ */
+function npmTokenFromEnvironment() {
+  for (const name of npmTokenEnvironmentNames) {
+    const value = process.env[name]
+    if (value !== undefined && value.trim() !== "") return value.trim()
+  }
+
+  return undefined
+}
+
+/**
+ * @param {string} authKey The key of the selected publish registry.
+ * @returns {boolean} Whether npm's own config files already scope a credential to that registry.
+ */
+function npmConfigCarriesScopedCredential(authKey) {
+  return npmConfiguredAuthRegistryKeys().has(authKey)
+}
+
+/**
+ * Configures npm authentication for the registry this release publishes to.
+ *
+ * npm reads neither a bare NPM_TOKEN nor a bare NODE_AUTH_TOKEN: measured on npm 11.17.0 the publication
+ * stops with ENEEDAUTH before any request is made. What npm does authenticate with is a credential scoped
+ * to the registry it is contacting, so the token is handed over under npm's own per-registry config key
+ * (`npm_config_//host/path/:_authToken`, the environment form of the npmrc entry that reaches the
+ * publication request as a bearer header). A credential the operator already scoped to that registry is
+ * never overridden and no other registry is touched.
+ * @param {string} packageName The validated package name the credential has to publish.
+ */
+function adoptNpmTokenForPublishRegistry(packageName) {
+  const token = npmTokenFromEnvironment()
+  const authKey = npmPublishAuthKey(packageName)
+
+  if (token === undefined || authKey === "") return
+  if (npmConfigCarriesScopedCredential(authKey)) return
+
+  process.env[`npm_config_${authKey}:_authToken`] = token
+}
+
+/**
+ * @returns {boolean} Whether any registry credential is available: one in npm's own config files, or one
+ * the environment offers for the release to configure.
  */
 function npmCredentialAvailable() {
-  return npmHasOwnCredential() || (process.env.NPM_TOKEN ?? "").trim() !== ""
-}
-
-/**
- * Gives npm the CI-convention `NPM_TOKEN` through `NODE_AUTH_TOKEN`, the variable npm's registry client
- * actually reads, because npm does not read a bare `NPM_TOKEN` on its own. It is applied only when npm
- * has no credential of its own, so a configured npmrc token is never overridden, and the value moves
- * between this process's environment only.
- */
-function adoptNpmTokenForNpm() {
-  const npmToken = (process.env.NPM_TOKEN ?? "").trim()
-
-  if (npmToken === "") return
-  if (npmHasOwnCredential()) return
-
-  process.env.NODE_AUTH_TOKEN = npmToken
+  return npmConfiguredAuthRegistryKeys().size > 0 || npmTokenFromEnvironment() !== undefined
 }
 
 /**
@@ -476,18 +559,18 @@ function npmWhoamiAccepted() {
 /**
  * Resolves npm authentication without treating a refused account endpoint as "no credentials".
  *
- * When `npm whoami` succeeds the session is authenticated and nothing else is needed. When it fails,
- * the gate asks only whether a credential exists at all: a granular access token is refused by the
- * account endpoints but accepted by the publish path, so publication of the package decides whether
- * that credential works, and an interactive `npm login` must not stand in for that decision. The
- * interactive login is attempted only when no credential exists and the session can answer prompts;
- * in a non-interactive session the release stops before any mutation with the credential sources named.
+ * `npm whoami` asks npm's account endpoints, which answer 401 for a granular access token even when the
+ * same token publishes normally. When it fails, the gate therefore asks only whether a credential exists
+ * at all: publication of the package decides whether that credential works, and an interactive
+ * `npm login` must not stand in for that decision. The login runs only when no credential exists and the
+ * session can answer its prompts; in a non-interactive session the release stops before any mutation
+ * with the credential sources named.
  * @param {string} packageName The validated package name the credential has to publish.
  */
 function ensureNpmAuth(packageName) {
   const credentialAvailable = npmCredentialAvailable()
 
-  adoptNpmTokenForNpm()
+  adoptNpmTokenForPublishRegistry(packageName)
 
   if (npmWhoamiAccepted()) return
 
@@ -500,16 +583,27 @@ function ensureNpmAuth(packageName) {
     return
   }
 
-  if (!process.stdin.isTTY) {
-    throw new Error(
-      `release-patch: npm is not authenticated and no registry credential is configured, and this session cannot ` +
-      `answer the prompts of an interactive \`npm login\`. Configure a credential npm can read before releasing ` +
-      `${packageName}: an \`_authToken\` entry in npm's user config, or the NODE_AUTH_TOKEN (or NPM_TOKEN) ` +
-      "environment variable. Never place a token in the repository."
-    )
+  ensureInteractiveNpmLogin(packageName)
+}
+
+/**
+ * Runs the interactive login only when the session can answer its prompts; otherwise the release aborts
+ * before any mutation, naming the credential sources to configure.
+ * @param {string} packageName The package the release must authenticate for.
+ */
+function ensureInteractiveNpmLogin(packageName) {
+  if (process.stdin.isTTY) {
+    run("npm login")
+
+    return
   }
 
-  run("npm login")
+  throw new Error(
+    `release-patch: npm is not authenticated and no registry credential is configured, and this session cannot ` +
+    `answer the prompts of an interactive \`npm login\`. Configure a credential before releasing ${packageName}: ` +
+    "an `_authToken` entry in npm's user config scoped to the publish registry, or the NPM_TOKEN (or " +
+    "NODE_AUTH_TOKEN) environment variable. Never place a token in the repository."
+  )
 }
 
 /**
@@ -943,7 +1037,7 @@ function ensureNoStrayReleaseChanges() {
 /**
  * Runs `npm publish` with both streams captured so npm's own refusal can be classified from its
  * response, replaying everything npm printed so nothing the operator would have seen is hidden.
- * stdin stays inherited so npm can still answer an interactive authentication prompt.
+ * stdin stays inherited so npm can still prompt an interactive operator.
  * @returns {{published: boolean, output: string}} Whether npm accepted the publication, and its output.
  */
 function runNpmPublish() {
@@ -972,9 +1066,9 @@ function npmPublishRefusalStatuses(output) {
 
 /**
  * Turns npm's publication refusal into the diagnosis an operator can act on. A granular access token is
- * accepted by the publish path but refused by npm's account endpoints, and a token whose scope excludes
- * this package answers 403 or 404 on the PUT for it rather than 401, so the status says whether the
- * credential was refused outright or simply cannot publish this package.
+ * accepted by the publish path but refused by npm's account endpoints, so the status says whether the
+ * credential was refused outright or simply could not publish this package — and a 404 on the package
+ * PUT is read as ambiguous, because the same 404 is what a revoked token answers too.
  * @param {string} packageName The package whose publication was refused.
  * @param {string} output npm's captured publish output.
  * @returns {string} The diagnosis sentence, or an empty string when npm reported no recognisable refusal.
@@ -983,9 +1077,9 @@ function publishRefusalDiagnosis(packageName, output) {
   const statuses = npmPublishRefusalStatuses(output)
 
   if (statuses.has("401")) {
-    return `npm refused the credentials it was given (401) for ${packageName}: no credential is configured, ` +
-      "or the configured token is no longer valid. Configure a credential npm can read — an `_authToken` " +
-      "entry in npm's user config, or NODE_AUTH_TOKEN."
+    return `npm refused the credentials it was given (401) for ${packageName}: no credential is configured ` +
+      `for ${npmPublishRegistry(packageName)}, or the configured token is no longer valid. Configure a ` +
+      "credential npm can read — an `_authToken` entry scoped to the publish registry, or NPM_TOKEN."
   }
 
   if (statuses.has("403")) {
@@ -995,9 +1089,10 @@ function publishRefusalDiagnosis(packageName, output) {
   }
 
   if (statuses.has("404")) {
-    return `npm refused the publication request for ${packageName} (404). A granular access token whose scope ` +
-      `excludes ${packageName} answers 404 on that PUT rather than 401, so check the token's package scope ` +
-      "before concluding the token itself is invalid."
+    return `npm answered the publication request for ${packageName} with 404. That status is ambiguous: it ` +
+      `is what a granular access token whose scope excludes ${packageName} answers, and it is also what a ` +
+      "revoked token answers, so the response alone cannot establish the token's scope. Check the token's " +
+      "validity and its package scope against the registry."
   }
 
   return ""
@@ -2527,7 +2622,7 @@ async function runRetirementMode(prNumber, requestedBranch) {
   const packageJson = readValidatedPackageJson()
   const packageName = packageJson.name
 
-  ensureNpmAuth()
+  ensureNpmAuth(packageName)
   fetchOriginAuthoritativeTags()
 
   const latest = latestAnnotatedReleaseTag()

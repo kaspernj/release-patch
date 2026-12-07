@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import {execFileSync, spawn} from "node:child_process"
+import {createServer} from "node:http"
 import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {dirname, join, resolve} from "node:path"
@@ -96,6 +97,12 @@ import {join} from "node:path"
 const args = process.argv.slice(2)
 appendFileSync(process.env.COMMAND_LOG, "npm " + args.join(" ") + "\\n")
 
+// Records only the *key* npm was handed a scoped credential under, never its value.
+if (process.env.REGISTRY_AUTH_MARKER) {
+  const authKey = Object.keys(process.env).find((key) => /^npm_config_[^\\s]*\\/:_authToken$/u.test(key))
+  if (authKey !== undefined) writeFileSync(process.env.REGISTRY_AUTH_MARKER, authKey.slice("npm_config_".length) + "\\n")
+}
+
 function readRegistry() {
   if (!existsSync(process.env.REGISTRY_FILE)) return []
   return JSON.parse(readFileSync(process.env.REGISTRY_FILE, "utf8"))
@@ -118,22 +125,20 @@ function pauseAt(stage) {
 
 const command = args[0]
 
-// Records only that npm was given a token environment credential, never its value.
-if (process.env.NODE_AUTH_TOKEN_MARKER && process.env.NODE_AUTH_TOKEN) {
-  writeFileSync(process.env.NODE_AUTH_TOKEN_MARKER, "set\\n")
-}
-
-if (command === "config" && args[1] === "get") {
-  const path = args[2] === "userconfig" ? process.env.FAKE_USERCONFIG_PATH : process.env.FAKE_GLOBALCONFIG_PATH
-  if (path) process.stdout.write(path + "\\n")
-  process.exit(0)
-}
-
 if (command === "whoami") {
   process.exit(process.env.NPM_WHOAMI_FAIL === "1" ? 1 : 0)
 }
 
 if (command === "login") {
+  process.exit(0)
+}
+
+if (command === "config" && args[1] === "get") {
+  const fixtureKey = args[2] === "userconfig" ? "FAKE_USERCONFIG_PATH"
+    : args[2] === "globalconfig" ? "FAKE_GLOBALCONFIG_PATH"
+      : \`FAKE_NPM_CONFIG_\${args[2]}\`
+  const value = process.env[fixtureKey] ?? (args[2] === "registry" ? "https://registry.npmjs.org/" : "")
+  if (value !== "") process.stdout.write(value + "\\n")
   process.exit(0)
 }
 
@@ -1337,19 +1342,36 @@ test("rejects unknown CLI arguments before doing anything", () => {
  * @returns {string} The fixture path.
  */
 function npmConfigFixture(context, contents) {
-  const path = join(context.workspace, "npmrc")
+  const path = join(context.workspace, `npmrc-${npmConfigFixtureCounter}`)
 
+  npmConfigFixtureCounter += 1
   writeFileSync(path, contents)
 
   return path
 }
 
+let npmConfigFixtureCounter = 0
+
 const npmRegistryOnlyConfig = "registry=https://registry.npmjs.org/\n"
+
+/**
+ * Reads the registry key the fake npm saw a scoped credential configured under, or null when npm was
+ * handed none. Only the key is ever recorded, never a value.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {Record<string, string>} env The CLI environment carrying REGISTRY_AUTH_MARKER.
+ * @returns {{authKey: string | null, output: string}} The configured registry key and the CLI output.
+ */
+function configuredRegistryAuthKey(context, env) {
+  const marker = join(context.workspace, "registry-auth-key")
+  const result = runCli(context, {env: {...env, REGISTRY_AUTH_MARKER: marker}})
+
+  return {authKey: existsSync(marker) ? readFileSync(marker, "utf8").trim() || null : null, output: result.output}
+}
 
 test("a configured npm credential is not replaced by an interactive login when npm's account endpoints refuse it", () => {
   withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
     const userconfig = npmConfigFixture(context, "//registry.npmjs.org/:_authToken=granular-token-value\n")
-    const result = runCli(context, {env: {NPM_WHOAMI_FAIL: "1", FAKE_USERCONFIG_PATH: userconfig, NPM_TOKEN: "", NODE_AUTH_TOKEN: ""}})
+    const result = runCli(context, {env: {NPM_WHOAMI_FAIL: "1", FAKE_USERCONFIG_PATH: userconfig, FAKE_GLOBALCONFIG_PATH: "", NPM_TOKEN: "", NODE_AUTH_TOKEN: ""}})
     const commands = commandsOf(context)
 
     assert.equal(result.failure, undefined, `a granular token must reach publication:\n${result.output}`)
@@ -1359,17 +1381,48 @@ test("a configured npm credential is not replaced by an interactive login when n
   })
 })
 
-test("NPM_TOKEN is handed to npm through NODE_AUTH_TOKEN when npm has no credential of its own", () => {
+test("an environment token configures npm auth for the selected publish registry", () => {
   withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
-    const userconfig = npmConfigFixture(context, npmRegistryOnlyConfig)
-    const marker = join(context.workspace, "node-auth-token-seen")
     const token = "npm-token-value-must-never-be-printed"
-    const result = runCli(context, {env: {NPM_WHOAMI_FAIL: "1", FAKE_USERCONFIG_PATH: userconfig, NPM_TOKEN: token, NODE_AUTH_TOKEN: "", NODE_AUTH_TOKEN_MARKER: marker}})
+    const userconfig = npmConfigFixture(context, npmRegistryOnlyConfig)
+    const authKey = configuredRegistryAuthKey(context, {NPM_WHOAMI_FAIL: "1", FAKE_USERCONFIG_PATH: userconfig, FAKE_GLOBALCONFIG_PATH: "", NPM_TOKEN: token, NODE_AUTH_TOKEN: ""})
+    const result = runCli(context, {env: {NPM_WHOAMI_FAIL: "1", FAKE_USERCONFIG_PATH: userconfig, FAKE_GLOBALCONFIG_PATH: "", NPM_TOKEN: token, NODE_AUTH_TOKEN: ""}})
 
-    assert.equal(result.failure, undefined, `NPM_TOKEN must authenticate the release:\n${result.output}`)
-    assert.equal(existsSync(marker), true, "npm must receive NPM_TOKEN through the variable its registry client reads")
+    assert.equal(authKey.authKey, "//registry.npmjs.org/:_authToken", "npm must be handed the token under its own per-registry config key")
+    assert.equal(result.failure, undefined, `the configured registry must authenticate the release:\n${result.output}`)
     assert.equal(result.output.includes(token), false, "a registry credential must never reach the CLI's output")
     assert.equal(ranCommand(commandsOf(context), "npm login"), false)
+  })
+})
+
+test("a scoped package's registry is the one the credential is configured for", () => {
+  withRelease({name: "@acme/pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["@acme/pkg@1.0.0"]}, (context) => {
+    const userconfig = npmConfigFixture(context, npmRegistryOnlyConfig)
+    const authKey = configuredRegistryAuthKey(context, {
+      NPM_WHOAMI_FAIL: "1",
+      FAKE_USERCONFIG_PATH: userconfig,
+      FAKE_GLOBALCONFIG_PATH: "",
+      "FAKE_NPM_CONFIG_@acme:registry": "https://npm.acme.example.com/",
+      NPM_TOKEN: "npm-token-value",
+      NODE_AUTH_TOKEN: ""
+    })
+
+    assert.equal(authKey.authKey, "//npm.acme.example.com/:_authToken", `the credential must follow the registry npm selects for the scope; CLI output:\n${authKey.output}`)
+  })
+})
+
+test("a credential npm already scopes to the publish registry is not overridden by an environment token", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const userconfig = npmConfigFixture(context, "registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=operator-scoped-token\n")
+    const authKey = configuredRegistryAuthKey(context, {
+      NPM_WHOAMI_FAIL: "1",
+      FAKE_USERCONFIG_PATH: userconfig,
+      FAKE_GLOBALCONFIG_PATH: "",
+      NPM_TOKEN: "environment-token",
+      NODE_AUTH_TOKEN: ""
+    })
+
+    assert.equal(authKey.authKey, null, "existing scoped configuration must win over the environment token")
   })
 })
 
@@ -1381,21 +1434,22 @@ test("a non-interactive session with no npm credential stops before any release 
     })
 
     assert.match(output, /_authToken/u)
-    assert.match(output, /NODE_AUTH_TOKEN \(or NPM_TOKEN\)/u)
+    assert.match(output, /NPM_TOKEN/u)
     assert.match(output, /Never place a token in the repository/u)
     assert.equal(ranCommand(commandsOf(context), "npm login"), false, "an unanswerable prompt must never be invoked")
   })
 })
 
-test("a 404 publication refusal names the package and the token scope a granular token must cover", () => {
+test("a 404 publication refusal names the package and states the status is ambiguous", () => {
   withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
     const {failure, output} = runCli(context, {env: {
       NPM_PUBLISH_REFUSAL: "npm error code E404\nnpm error 404 Not Found - PUT https://registry.npmjs.org/my-pkg - Not found"
     }})
 
     assert.ok(failure, "a refused publication must still exit non-zero")
-    assert.match(output, /npm refused the publication request for my-pkg \(404\)/u)
-    assert.match(output, /answers 404 on that PUT rather than 401/u)
+    assert.match(output, /answered the publication request for my-pkg with 404/u)
+    assert.match(output, /That status is ambiguous/u)
+    assert.match(output, /revoked token answers/u)
     assert.match(output, /release-patch --resume/u)
   })
 })
@@ -1423,14 +1477,256 @@ test("a 401 publication refusal says the credential itself was refused", () => {
   })
 })
 
-test("a publish failure npm does not classify keeps the resume recovery text unchanged", () => {
-  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
-    const {failure, output} = runCli(context, {env: {NPM_PUBLISH_FAIL: "1"}})
+/** The fixture credential the loopback registry tests publish with. It is never printed by the suite. */
+const loopbackToken = "loopback-fixture-token"
 
-    assert.ok(failure)
-    assert.match(output, /tagged on origin but not on npm/u)
-    assert.equal(output.includes("refused the credentials"), false, "an unclassified refusal must not invent a credential diagnosis")
+/**
+ * @typedef {object} LoopbackRequestRecord
+ * @property {string | undefined} method The request method.
+ * @property {string | null} authorization The credential the request carried.
+ */
+
+/**
+ * @typedef {object} LoopbackRegistry
+ * @property {string} url The registry URL a release publishes to.
+ * @property {LoopbackRequestRecord[]} requests Every request the registry answered.
+ * @property {() => Promise<void>} close Stops the registry.
+ */
+
+/**
+ * @param {import("node:http").ServerResponse} response The response to answer.
+ * @param {number} status The status to send.
+ * @param {Record<string, unknown>} payload The JSON body to send.
+ */
+function respondLoopbackJson(response, status, payload) {
+  response.writeHead(status, {"content-type": "application/json"})
+  response.end(JSON.stringify(payload))
+}
+
+/**
+ * @param {import("node:buffer").Buffer[]} chunks The publication body as received.
+ * @returns {Record<string, unknown>} The versions the publication carried.
+ */
+function loopbackPublishedVersions(chunks) {
+  if (chunks.length === 0) return {}
+
+  return JSON.parse(Buffer.concat(chunks).toString("utf8")).versions ?? {}
+}
+
+/**
+ * @param {string} name The package name.
+ * @param {Set<string>} versions Its published versions.
+ * @returns {Record<string, unknown>} A packument npm can read the versions from.
+ */
+function loopbackPackument(name, versions) {
+  const list = [...versions]
+
+  return {
+    name,
+    "dist-tags": {latest: list.at(-1)},
+    versions: Object.fromEntries(list.map((version) => [version, {name, version, license: "ISC"}]))
+  }
+}
+
+/**
+ * @param {Map<string, Set<string>>} published Published versions per package.
+ * @param {import("node:http").IncomingMessage} request The publication request.
+ * @param {import("node:http").ServerResponse} response The response to answer.
+ * @param {import("node:buffer").Buffer[]} chunks The request body.
+ * @param {string} name The package name.
+ */
+function answerLoopbackPublication(published, request, response, chunks, name) {
+  if (request.headers.authorization === undefined) {
+    respondLoopbackJson(response, 401, {error: "authentication required"})
+
+    return
+  }
+
+  const versions = published.get(name) ?? new Set()
+
+  for (const version of Object.keys(loopbackPublishedVersions(chunks))) versions.add(version)
+  published.set(name, versions)
+  respondLoopbackJson(response, 201, {ok: true})
+}
+
+/**
+ * @param {Map<string, Set<string>>} published Published versions per package.
+ * @param {import("node:http").ServerResponse} response The response to answer.
+ * @param {string} name The package name.
+ */
+function answerLoopbackLookup(published, response, name) {
+  const versions = published.get(name)
+
+  if (versions === undefined || versions.size === 0) {
+    respondLoopbackJson(response, 404, {error: "[not_found] document not found"})
+
+    return
+  }
+
+  respondLoopbackJson(response, 200, loopbackPackument(name, versions))
+}
+
+/**
+ * @param {Map<string, Set<string>>} published Published versions per package.
+ * @param {LoopbackRequestRecord[]} requests The record list to append to.
+ * @param {import("node:http").IncomingMessage} request The request.
+ * @param {import("node:http").ServerResponse} response The response.
+ */
+function answerLoopbackRequest(published, requests, request, response) {
+  /** @type {import("node:buffer").Buffer[]} */
+  const chunks = []
+
+  request.on("data", (chunk) => chunks.push(chunk))
+  request.on("end", () => {
+    const name = decodeURIComponent((request.url ?? "").replace(/^\//u, ""))
+
+    requests.push({method: request.method, authorization: request.headers.authorization ?? null})
+
+    if (request.method === "PUT") {
+      answerLoopbackPublication(published, request, response, chunks, name)
+
+      return
+    }
+
+    answerLoopbackLookup(published, response, name)
   })
+}
+
+/**
+ * Starts a loopback npm registry that records the credential every request carries and answers the
+ * package lookups a release makes, so a real npm publication can be observed end to end.
+ * @param {string[]} seededSpecs `name@version` specs to seed as already published.
+ * @returns {Promise<LoopbackRegistry>} The running registry.
+ */
+async function startLoopbackRegistry(seededSpecs) {
+  const published = new Map()
+
+  for (const spec of seededSpecs) {
+    const boundary = spec.lastIndexOf("@")
+    const versions = published.get(spec.slice(0, boundary)) ?? new Set()
+
+    versions.add(spec.slice(boundary + 1))
+    published.set(spec.slice(0, boundary), versions)
+  }
+
+  /** @type {LoopbackRequestRecord[]} */
+  const requests = []
+  const server = createServer((request, response) => answerLoopbackRequest(published, requests, request, response))
+
+  await /** @type {Promise<void>} */ (new Promise((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen())))
+  const address = /** @type {import("node:net").AddressInfo} */ (server.address())
+
+  return {
+    url: `http://127.0.0.1:${address.port}/`,
+    requests,
+    close: () => /** @type {Promise<void>} */ (new Promise((resolveClose, rejectClose) => {
+      server.close((error) => error === undefined ? resolveClose() : rejectClose(error))
+    }))
+  }
+}
+
+/**
+ * Runs the CLI with the real npm and the real git against a loopback registry, with npm's user and global
+ * config isolated in the scenario workspace so the suite never depends on the machine running it.
+ * The CLI must be spawned, not run synchronously: the loopback registry is served by this test process,
+ * so a blocking call would stop it from answering the publication request.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {string} registryUrl The loopback registry URL.
+ * @param {Record<string, string>} [env] Additional environment controls.
+ * @param {string[]} [args] CLI arguments.
+ * @returns {Promise<{code: number | null, output: string}>} Completion result.
+ */
+async function runCliAgainstLoopback(context, registryUrl, env = {}, args = []) {
+  const fullEnv = cliEnvironment(context, {
+    PATH: process.env.PATH ?? "",
+    NPM_CONFIG_REGISTRY: registryUrl,
+    NPM_CONFIG_USERCONFIG: npmConfigFixture(context, ""),
+    NPM_CONFIG_GLOBALCONFIG: npmConfigFixture(context, ""),
+    NPM_CONFIG_CACHE: join(context.workspace, "npm-cache"),
+    NPM_CONFIG_AUDIT: "false",
+    NPM_CONFIG_FUND: "false",
+    NPM_TOKEN: "",
+    NODE_AUTH_TOKEN: "",
+    ...env
+  })
+
+  return collectChildResult(spawn(process.execPath, [releasePatchBin, ...args], {cwd: context.work, env: fullEnv}))
+}
+
+/**
+ * Finds the publication request a loopback registry received.
+ * @param {LoopbackRequestRecord[]} requests Recorded requests.
+ * @returns {LoopbackRequestRecord | undefined} The publication request, if any.
+ */
+function publicationRequest(requests) {
+  return requests.find((record) => record.method === "PUT")
+}
+
+test("a real npm publication carries the bearer credential configured for the publish registry", async () => {
+  const registry = await startLoopbackRegistry(["loopback-pkg@1.0.0"])
+
+  try {
+    await withReleaseAsync({name: "loopback-pkg", scripts: {}, annotatedTags: ["v1.0.0"]}, async (context) => {
+      const result = await runCliAgainstLoopback(context, registry.url, {NPM_TOKEN: loopbackToken})
+
+      assert.equal(result.code, 0, `the environment credential must publish:\n${result.output}`)
+      assert.equal(publicationRequest(registry.requests)?.authorization, `Bearer ${loopbackToken}`)
+      assert.equal(result.output.includes(loopbackToken), false, "the credential must never reach the CLI output")
+    })
+  } finally {
+    await registry.close()
+  }
+})
+
+test("the resume path carries the same bearer credential through a real npm publication", async () => {
+  const registry = await startLoopbackRegistry([])
+
+  try {
+    await withReleaseAsync({name: "loopback-pkg", scripts: {}, version: "1.0.1", annotatedTags: ["v1.0.1"], published: []}, async (context) => {
+      const result = await runCliAgainstLoopback(context, registry.url, {NPM_TOKEN: loopbackToken}, ["--resume"])
+
+      assert.equal(result.code, 0, `the resumed release must publish:\n${result.output}`)
+      assert.equal(publicationRequest(registry.requests)?.authorization, `Bearer ${loopbackToken}`)
+    })
+  } finally {
+    await registry.close()
+  }
+})
+
+test("a credential already scoped to the publish registry in npm config is the one a real publication carries", async () => {
+  const registry = await startLoopbackRegistry(["loopback-pkg@1.0.0"])
+
+  try {
+    await withReleaseAsync({name: "loopback-pkg", scripts: {}, annotatedTags: ["v1.0.0"]}, async (context) => {
+      const scopedToken = "operator-scoped-token"
+      const scopedKey = `//${new URL(registry.url).host}${new URL(registry.url).pathname}`
+      const result = await runCliAgainstLoopback(context, registry.url, {
+        NPM_CONFIG_USERCONFIG: npmConfigFixture(context, `registry=${registry.url}\n${scopedKey}:_authToken=${scopedToken}\n`),
+        NPM_TOKEN: loopbackToken
+      })
+
+      assert.equal(result.code, 0, `the scoped credential must publish:\n${result.output}`)
+      assert.equal(publicationRequest(registry.requests)?.authorization, `Bearer ${scopedToken}`, "npm config scoped to the registry must win over the environment token")
+    })
+  } finally {
+    await registry.close()
+  }
+})
+
+test("a real npm run with no credential at all aborts before attempting any publication", async () => {
+  const registry = await startLoopbackRegistry(["loopback-pkg@1.0.0"])
+
+  try {
+    await withReleaseAsync({name: "loopback-pkg", scripts: {}, annotatedTags: ["v1.0.0"]}, async (context) => {
+      const result = await runCliAgainstLoopback(context, registry.url)
+
+      assert.notEqual(result.code, 0, "an unauthenticated non-interactive release must fail")
+      assert.match(result.output, /cannot answer the prompts of an interactive `npm login`/u)
+      assert.equal(publicationRequest(registry.requests), undefined, "no publication request may be attempted")
+    })
+  } finally {
+    await registry.close()
+  }
 })
 
 /**
@@ -2290,6 +2586,7 @@ test("a failed real publish pushes the tag, explains recovery, and resume finish
     assert.ok(failure, "a failed publish must surface a non-zero exit")
     assert.match(output, /tagged on origin but not on npm/u)
     assert.match(output, /--resume/u)
+    assert.equal(output.includes("refused the credentials"), false, "an unclassified publish failure must not invent a credential diagnosis")
 
     // The commit and tag reached origin before publish failed, so recovery must not re-create them.
     assert.equal(git(context.origin, ["cat-file", "-t", "v1.0.1"]).trim(), "tag")
