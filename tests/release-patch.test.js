@@ -2855,7 +2855,7 @@ function providerGeneration(headSha, rows) {
 /**
  * @param {number} number Pull request number.
  * @param {string} headSha Live head.
- * @param {{merged?: boolean, mergeable?: boolean, mergeCommitSha?: string | null}} [state] Provider state.
+ * @param {{merged?: boolean, mergeable?: boolean, mergeCommitSha?: string | null, headRef?: string | null}} [state] Provider state.
  * @returns {Record<string, unknown>} Pull payload in the provider's field shape.
  */
 function providerPull(number, headSha, state = {}) {
@@ -2864,7 +2864,7 @@ function providerPull(number, headSha, state = {}) {
     state: state.merged ? "closed" : "open",
     merged: state.merged === true,
     mergeable: state.mergeable !== false,
-    head: {sha: headSha},
+    head: {sha: headSha, ref: state.headRef ?? null},
     merge_commit_sha: state.mergeCommitSha ?? null
   }
 }
@@ -3011,9 +3011,10 @@ globalThis.fetch = async (url, init) => {
  * @param {Array<{method: string, path: string, payload: unknown, status?: number, sideEffect?: string[]}>} scripted Routes to serve in order.
  * @param {number} prNumber Pull request number.
  * @param {Record<string, string>} [extraEnv] Additional fixture controls.
+ * @param {string[]} [modeArgs] Mode flag to run with the pull request number.
  * @returns {{failure?: Error & {status?: number}, stdout: string, stderr: string, output: string}} The run result.
  */
-function runGateCli(context, scripted, prNumber, extraEnv = {}) {
+function runGateCli(context, scripted, prNumber, extraEnv = {}, modeArgs = ["--finish-through-pr"]) {
   const fixtureFile = join(context.workspace, "provider-fixture.json")
   const moduleFile = join(context.workspace, "fake-provider-fetch.mjs")
 
@@ -3028,7 +3029,7 @@ function runGateCli(context, scripted, prNumber, extraEnv = {}) {
   })
 
   try {
-    const stdout = execFileSync(process.execPath, ["--import", pathToFileURL(moduleFile).href, releasePatchBin, "--finish-through-pr", String(prNumber)], {cwd: context.work, env, encoding: "utf8", stdio: "pipe"})
+    const stdout = execFileSync(process.execPath, ["--import", pathToFileURL(moduleFile).href, releasePatchBin, ...modeArgs, String(prNumber)], {cwd: context.work, env, encoding: "utf8", stdio: "pipe"})
 
     return {failure: undefined, stdout, stderr: "", output: stdout}
   } catch (error) {
@@ -3634,6 +3635,199 @@ test("the shipped command documents the pull-request owner flow in CLI help with
 
     assert.equal(result.failure, undefined, `expected help to succeed:\n${result.output}`)
     assert.match(result.output, /release-patch --finish-through-pr <pull request number>/u)
+    assert.match(result.output, /release-patch --retire-candidate <pull request number> \[--branch <name>\]/u)
     assertNoReleaseMutations(commandsOf(context))
+  })
+})
+
+// --- Retiring a rejected candidate: the tag and commit stay, a fresh immutable candidate is prepared. ---
+
+/**
+ * Runs the retirement flow against the scripted provider.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {Array<{method: string, path: string, payload: unknown, status?: number, sideEffect?: string[]}>} scripted Routes to serve in order.
+ * @param {Record<string, string>} [extraEnv] Additional fixture controls.
+ * @returns {{failure?: Error & {status?: number}, stdout: string, stderr: string, output: string}} The run result.
+ */
+function runRetireCli(context, scripted, extraEnv = {}) {
+  return runGateCli(context, scripted, 7, extraEnv, ["--retire-candidate"])
+}
+
+/**
+ * Asserts a retirement prepared exactly one fresh candidate push, read exactly one provider route and
+ * published nothing: the flow prepares a candidate, it never merges or ships one.
+ * @param {string[]} commands The recorded command lines.
+ * @param {string} branch Fresh candidate branch.
+ * @param {string} releaseTag Fresh candidate tag.
+ */
+function assertRetirementPreparedFreshCandidate(commands, branch, releaseTag) {
+  assertPushTargetsReleaseBranch(commands, branch, releaseTag)
+  assert.equal(commands.filter((line) => line.startsWith("GET ")).length, 1, "the retirement reads the candidate pull request and no check generation")
+  assert.equal(commands.some((line) => line.startsWith("POST")), false, "a retirement never merges anything")
+}
+
+/**
+ * Asserts a refused retirement prepared nothing at all.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {string[]} [expectedRegistry] The specs the fixture must still hold published.
+ */
+function assertRetirementPreparedNothing(context, expectedRegistry = ["my-pkg@1.0.0"]) {
+  const commands = commandsOf(context)
+
+  assert.equal(commands.some(isReleaseMutation), false, `a refused retirement may not mutate release state: ${commands.join("\n")}`)
+  assert.equal(originRef(context, "refs/heads/release/v1.0.2"), null, "no fresh candidate branch may reach origin")
+  assert.equal(originRef(context, "refs/tags/v1.0.2"), null, "no fresh candidate tag may reach origin")
+  assertRegistryUnchanged(context, expectedRegistry)
+}
+
+test("the retirement keeps the rejected candidate and prepares the next patch as a fresh candidate on its own branch", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const baselineMaster = revParse(context.origin, "master")
+    const retiredCommit = prepareProtectedBump(context)
+
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const {failure, output} = runRetireCli(context, [
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, retiredCommit, {mergeable: true, headRef: "release/v1.0.1"})}
+    ], {GIT_PROTECTED_MASTER: "1"})
+
+    assert.equal(failure, undefined, `expected the retirement to prepare a fresh candidate:\n${output}`)
+    assert.match(output, /retiring v1\.0\.1 \(tag object [0-9a-f]{40} at commit [0-9a-f]{40}, pull request 7 unmerged/u)
+    assert.match(output, /my-pkg@1\.0\.1 absent from npm/u)
+    assert.match(output, /Preparing v1\.0\.2 as the fresh candidate/u)
+
+    assertRetirementPreparedFreshCandidate(commandsOf(context), "release/v1.0.2", "v1.0.2")
+
+    const freshCommit = originRef(context, "refs/heads/release/v1.0.2")
+
+    assert.ok(freshCommit !== null, "origin must carry the fresh candidate branch")
+    assert.notEqual(freshCommit, retiredCommit, "the fresh candidate is new immutable source, never the retired commit")
+    assert.equal(originRef(context, "refs/tags/v1.0.2^{commit}"), freshCommit, "the fresh candidate carries its own annotated tag at its own commit")
+    assert.equal(originRef(context, "refs/tags/v1.0.1^{commit}"), retiredCommit, "the retired tag must still name the rejected candidate commit")
+    assert.equal(originRef(context, "refs/heads/release/v1.0.1"), retiredCommit, "the retired candidate branch must stay exactly where it was prepared")
+    assert.equal(originRef(context, "refs/heads/master"), baselineMaster, "the protected default branch must not move")
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+  })
+})
+
+test("the retirement refuses a candidate npm already holds, because that tag is a shipped release", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const retiredCommit = prepareProtectedBump(context)
+
+    writeGateConfig(context)
+    writeFileSync(context.registryFile, JSON.stringify(["my-pkg@1.0.0", "my-pkg@1.0.1"]))
+    clearCommands(context)
+
+    const {failure, output} = runRetireCli(context, [
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, retiredCommit, {mergeable: true, headRef: "release/v1.0.1"})}
+    ])
+
+    assert.ok(failure, "a published version is a release record, not a candidate")
+    assert.match(output, /my-pkg@1\.0\.1 is published on npm, so annotated v1\.0\.1 is a release record/u)
+    assert.equal(commandsOf(context).some((line) => line.startsWith("GET ")), false, "the registry guard refuses before any provider read")
+    assert.equal(originRef(context, "refs/tags/v1.0.1^{commit}"), retiredCommit, "the tag must stay where it is")
+    assertRetirementPreparedNothing(context, ["my-pkg@1.0.0", "my-pkg@1.0.1"])
+  })
+})
+
+test("the retirement refuses a candidate whose tagged commit already reached the default branch and points at resume", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+
+    simulateProviderMerge(context, preparedCommit)
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const {failure, output} = runRetireCli(context, [])
+
+    assert.ok(failure, "a candidate that reached master is finished by resume, never retired")
+    assert.match(output, new RegExp(`v1\\.0\\.1 commit ${preparedCommit} is already an ancestor of origin/master`, "u"))
+    assert.match(output, /Run `release-patch --resume` to publish exactly v1\.0\.1/u)
+    assert.equal(commandsOf(context).some((line) => line.startsWith("GET ")), false, "the ancestry guard refuses before any provider read")
+    assertRetirementPreparedNothing(context)
+  })
+})
+
+test("the retirement refuses a pull request the provider reports as merged instead of retiring shipped source", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const preparedCommit = prepareProtectedBump(context)
+
+    // A squash merge puts different source on master while the tag still names the candidate, so the
+    // ancestry guard passes and only the provider's own merged verdict can refuse this state.
+    git(context.work, ["checkout", "-B", "squashed-merge-simulation", "master"])
+    git(context.work, ["cherry-pick", preparedCommit])
+    git(context.work, ["commit", "--amend", "-m", "squashed bump of the patch version"])
+    const squashedCommit = revParse(context.work, "HEAD")
+
+    git(context.work, ["push", "origin", `${squashedCommit}:refs/heads/master`])
+    git(context.work, ["checkout", "master"])
+
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const {failure, output} = runRetireCli(context, [
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, preparedCommit, {merged: true, mergeCommitSha: squashedCommit, headRef: "release/v1.0.1"})}
+    ])
+
+    assert.ok(failure, "a merged pull request cannot be retired")
+    assert.match(output, /pull request 7 is merged, so v1\.0\.1 reached the default branch/u)
+    assertRetirementPreparedNothing(context)
+  })
+})
+
+test("the retirement refuses a pull request that is not the candidate's own bump pull request", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const retiredCommit = prepareProtectedBump(context)
+
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const {failure, output} = runRetireCli(context, [
+      {method: "GET", path: "/pulls/7", payload: providerPull(7, retiredCommit, {mergeable: true, headRef: "feature/some-other-work"})}
+    ])
+
+    assert.ok(failure, "a pull request that does not own the candidate cannot retire it")
+    assert.match(output, /pull request 7 is not the bump pull request for v1\.0\.1: its head branch is feature\/some-other-work, not release\/v1\.0\.1/u)
+    assertRetirementPreparedNothing(context)
+  })
+})
+
+test("the retirement refuses when origin moves the candidate tag while the provider read runs", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const retiredCommit = prepareProtectedBump(context)
+
+    git(context.work, ["checkout", "-B", "repaired-candidate", "release/v1.0.1"])
+    git(context.work, ["commit", "--allow-empty", "-m", "repaired candidate source"])
+
+    const repairedCommit = revParse(context.work, "HEAD")
+
+    git(context.work, ["push", "origin", `${repairedCommit}:refs/heads/release/v1.0.1`])
+    git(context.work, ["checkout", "master"])
+
+    writeGateConfig(context)
+    clearCommands(context)
+
+    const {failure, output} = runRetireCli(context, [
+      {
+        method: "GET",
+        path: "/pulls/7",
+        payload: providerPull(7, repairedCommit, {mergeable: true, headRef: "release/v1.0.1"}),
+        sideEffect: ["update-ref", "refs/tags/v1.0.1", repairedCommit]
+      }
+    ])
+
+    assert.ok(failure, "a candidate tag that moved during the provider read is a raced state, not a retirement")
+    assert.match(output, new RegExp(`origin moved v1\\.0\\.1 from tag object [0-9a-f]{40} at commit ${retiredCommit} to ${repairedCommit}`, "u"))
+    assert.equal(originRef(context, "refs/tags/v1.0.1^{commit}"), repairedCommit, "the retirement must not move or restore the tag it refused to retire")
+    assertRetirementPreparedNothing(context)
+  })
+})
+
+test("--retire-candidate requires a pull request number and a Git-acceptable branch before anything runs", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], gitignore: gateGitignore}, (context) => {
+    assertBlocked(context, /--retire-candidate requires a pull request number/u, {args: ["--retire-candidate"]})
+    assertBlocked(context, /--retire-candidate requires a pull request number/u, {args: ["--retire-candidate", "0"]})
+    assertBlocked(context, /--retire-candidate requires a pull request number/u, {args: ["--retire-candidate", "7", "--branch", "release/../v1.0.2"]})
   })
 })

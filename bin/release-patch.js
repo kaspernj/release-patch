@@ -24,6 +24,7 @@ const helpText = `Usage:
   release-patch --resume
   release-patch --bump-branch [--branch <name>]
   release-patch --finish-through-pr <pull request number>
+  release-patch --retire-candidate <pull request number> [--branch <name>]
   release-patch --reconcile-published X.Y.Z --expected-git-head <40-character lowercase SHA>
   release-patch --bootstrap-published X.Y.Z --expected-git-head <40-character lowercase SHA>
   release-patch --help`
@@ -78,7 +79,7 @@ function runCapture(command) {
 /** Matches an exact `vX.Y.Z` release tag with no pre-release or build metadata. */
 const releaseTagPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u
 
-/** @typedef {{kind: string, help: boolean, resume: boolean, bumpBranch?: boolean, branch?: string, finishThroughPr?: number, reconcilePublished?: string, bootstrapPublished?: string, expectedGitHead?: string}} CliMode */
+/** @typedef {{kind: string, help: boolean, resume: boolean, bumpBranch?: boolean, branch?: string, finishThroughPr?: number, retireCandidate?: number, reconcilePublished?: string, bootstrapPublished?: string, expectedGitHead?: string}} CliMode */
 
 /**
  * Parses the CLI invocation, accepting only the documented flags and rejecting anything else so a
@@ -96,7 +97,7 @@ function parseCliArgs(argv) {
 
   throw new Error(
     `release-patch: unknown argument ${JSON.stringify(args[0])}. Supported modes are --resume, --bump-branch, ` +
-    "--finish-through-pr <pull request number>, " +
+    "--finish-through-pr <pull request number>, --retire-candidate <pull request number>, " +
     "--reconcile-published X.Y.Z --expected-git-head <SHA>, and " +
     "--bootstrap-published X.Y.Z --expected-git-head <SHA>; run without flags for a normal patch release. " +
     "Reconcile consecutive published gaps by invoking each version separately with its own reviewed SHA."
@@ -162,6 +163,25 @@ function parseFinishThroughPrArgs(args) {
 }
 
 /**
+ * Parses the rejected-candidate retirement mode. The pull request number is required and must be a plain
+ * positive integer, so a typo cannot retire a different candidate; the branch override is optional and must
+ * be a Git-acceptable ref name, checked before any release mutation so a bad name cannot be pushed.
+ * @param {string[]} args CLI arguments beginning with --retire-candidate.
+ * @returns {CliMode} Retirement mode.
+ */
+function parseRetireCandidateArgs(args) {
+  if (args.length === 1 || !/^[1-9]\d*$/u.test(args[1])) throwInvalidRetireCandidateArgs()
+
+  const mode = {kind: "retireCandidate", help: false, resume: false, retireCandidate: Number(args[1])}
+
+  if (args.length === 2) return mode
+
+  if (args[2] !== "--branch" || !gitSucceeds(["check-ref-format", `refs/heads/${args[3]}`])) throwInvalidRetireCandidateArgs()
+
+  return {...mode, branch: args[3]}
+}
+
+/**
  * @param {string[]} args CLI arguments beginning with --reconcile-published.
  * @returns {CliMode} Reconcile mode.
  */
@@ -201,6 +221,7 @@ const cliModeParsers = new Map([
   ["--resume", parseResumeArgs],
   ["--bump-branch", parseBumpBranchArgs],
   ["--finish-through-pr", parseFinishThroughPrArgs],
+  ["--retire-candidate", parseRetireCandidateArgs],
   ["--reconcile-published", parseReconcileArgs],
   ["--bootstrap-published", parseBootstrapArgs]
 ])
@@ -243,6 +264,17 @@ function throwInvalidBumpBranchArgs() {
   throw new Error(
     "release-patch: --bump-branch takes no argument, or `--branch <Git-acceptable branch name>`. " +
     "The default branch is `release/v<version>`."
+  )
+}
+
+/**
+ * @returns {never} Always throws.
+ */
+function throwInvalidRetireCandidateArgs() {
+  throw new Error(
+    "release-patch: --retire-candidate requires a pull request number, for example `--retire-candidate 248`, " +
+    "optionally with `--branch <Git-acceptable branch name>` for the fresh candidate. The default branch is " +
+    "`release/v<new version>`."
   )
 }
 
@@ -2266,6 +2298,166 @@ function runBumpBranchMode(packageJson, packageName, latest, requestedBranch) {
   runBumpBranchRelease(packageJson, packageName, deriveNextPatchVersion(latest.version), requestedBranch)
 }
 
+/**
+ * Runs the retirement from the same authoritative preamble every other tag-derived mode uses: master synced,
+ * manifest validated, origin's tag set authoritative. A retirement decided from a local-only or stale tag
+ * would name the wrong candidate.
+ * @param {number} prNumber The candidate's own bump pull request.
+ * @param {string | undefined} requestedBranch Branch for the fresh candidate.
+ */
+async function runRetirementMode(prNumber, requestedBranch) {
+  ensureLatestMaster()
+
+  const packageJson = readValidatedPackageJson()
+  const packageName = packageJson.name
+
+  ensureNpmAuth()
+  fetchOriginAuthoritativeTags()
+
+  const latest = latestAnnotatedReleaseTag()
+
+  if (latest === null) {
+    throw new Error(
+      "release-patch: --retire-candidate could not find a valid annotated vX.Y.Z release tag to retire. The candidate " +
+      "is the latest annotated release tag; nothing was retired or prepared."
+    )
+  }
+
+  await runRetireCandidateMode(packageJson, packageName, latest, prNumber, requestedBranch)
+}
+
+/**
+ * Retires a rejected candidate and prepares a fresh immutable one in its place. The candidate is the latest
+ * annotated release tag, and it is only a candidate while npm does not hold its version and its commit never
+ * reached the default branch: a published version is a shipped release, and a tagged commit already in master
+ * history means its pull request merged. Both are refusals, not a retirement.
+ *
+ * The retired tag and its commit are never moved, deleted or re-pointed. The run records them and prepares the
+ * next patch as a fresh candidate on its own branch with its own annotated tag, exactly as `--bump-branch`
+ * does, and that candidate is finished only by its own pull request after its own required checks pass at its
+ * exact head — a retired candidate can never authorize a publication.
+ * @param {{name: string, version?: string, scripts?: Record<string, string>}} packageJson The validated manifest.
+ * @param {string} packageName The validated package name.
+ * @param {{tag: string, version: {major: number, minor: number, patch: number}}} latest The candidate to retire.
+ * @param {number} prNumber The candidate's own bump pull request.
+ * @param {string | undefined} requestedBranch Branch for the fresh candidate, or undefined for the default.
+ */
+async function runRetireCandidateMode(packageJson, packageName, latest, prNumber, requestedBranch) {
+  const config = parseGateConfig(readGateConfigFile())
+
+  ensureGateConfigMatchesOrigin(config)
+
+  const client = createProviderClient(config, gateFetch, readGateToken(config))
+  const version = versionString(latest.version)
+  const {tagObject, tagCommit} = annotatedTagObjects(latest.tag)
+
+  ensureCandidateVersionIsUnpublished(packageName, version, latest.tag)
+  ensureCandidateCommitIsUnmerged(packageName, version, latest.tag, tagCommit)
+
+  const pull = await readVerifiedPullRequest(client, prNumber)
+
+  ensureRetirementBelongsToCandidatePullRequest(pull, prNumber, latest.tag)
+  ensureCandidateTagStillNamesTheRetiredCommit(latest.tag, tagObject, tagCommit)
+
+  const nextVersion = deriveNextPatchVersion(latest.version)
+
+  console.log(
+    `release-patch: retiring ${latest.tag} (tag object ${tagObject} at commit ${tagCommit}, pull request ${prNumber} ` +
+    `unmerged, ${packageName}@${version} absent from npm). The retired tag and commit stay on origin exactly as ` +
+    `recorded and ${version} is never published. Preparing v${nextVersion} as the fresh candidate, which is finished ` +
+    "only by its own pull request after its own required checks pass at its exact head."
+  )
+
+  runBumpBranchRelease(packageJson, packageName, nextVersion, requestedBranch)
+}
+
+/**
+ * A version that npm holds is a shipped release, not a rejected candidate. Retiring it would rewrite the
+ * record of what was published, so the refusal comes before any provider read or release mutation.
+ * @param {string} packageName Validated package name.
+ * @param {string} version Candidate version.
+ * @param {string} releaseTag Candidate annotated release tag.
+ */
+function ensureCandidateVersionIsUnpublished(packageName, version, releaseTag) {
+  if (lookupPublishedVersion(`${packageName}@${version}`).trim() === "") return
+
+  throw new Error(
+    `release-patch: ${packageName}@${version} is published on npm, so annotated ${releaseTag} is a release record ` +
+    "and not a rejected candidate; --retire-candidate never retires a shipped release, and nothing was retired or " +
+    "prepared."
+  )
+}
+
+/**
+ * A candidate whose tagged commit already belongs to origin master history was merged, so its finish step is
+ * the exact-state recovery path. Preparing a fresh candidate in that state would race a release that is
+ * already in the default branch.
+ * @param {string} packageName Validated package name.
+ * @param {string} version Candidate version.
+ * @param {string} releaseTag Candidate annotated release tag.
+ * @param {string} tagCommit Commit the annotated tag peels to.
+ */
+function ensureCandidateCommitIsUnmerged(packageName, version, releaseTag, tagCommit) {
+  if (!gitSucceeds(["merge-base", "--is-ancestor", tagCommit, "origin/master"])) return
+
+  throw new Error(
+    `release-patch: ${packageName}@${version} is not published and ${releaseTag} commit ${tagCommit} is already an ` +
+    "ancestor of origin/master, so its bump pull request merged. Run `release-patch --resume` to publish exactly " +
+    `${releaseTag}; --retire-candidate never retires a candidate that reached the default branch, and nothing was ` +
+    "retired or prepared."
+  )
+}
+
+/**
+ * Binds the retirement to the candidate's own bump pull request. A pull request that is merged, or whose head
+ * branch belongs to a different candidate, is not evidence about this tag, so the run refuses instead of
+ * retiring a candidate it cannot prove it owns.
+ * @param {{number: number, headRef: string | null, merged: boolean}} pull Verified pull request state.
+ * @param {number} prNumber Pull request number the operator named.
+ * @param {string} releaseTag Candidate annotated release tag.
+ */
+function ensureRetirementBelongsToCandidatePullRequest(pull, prNumber, releaseTag) {
+  const expectedBranch = defaultBumpBranchName(releaseTag)
+
+  if (pull.merged) {
+    throw new Error(
+      `release-patch: pull request ${prNumber} is merged, so ${releaseTag} reached the default branch; the finish ` +
+      "step is `release-patch --resume`, and nothing was retired or prepared."
+    )
+  }
+
+  if (pull.headRef !== expectedBranch) {
+    throw new Error(
+      `release-patch: pull request ${prNumber} is not the bump pull request for ${releaseTag}: its head branch is ` +
+      `${pull.headRef ?? "unreadable"}, not ${expectedBranch}. Refusing to retire a candidate this pull request does ` +
+      "not own; nothing was retired or prepared."
+    )
+  }
+}
+
+/**
+ * The provider read takes time, and a tag that moved on origin during it means someone else is acting on the
+ * same candidate. Re-reading origin's own tag refs after the provider call turns that race into a refusal
+ * rather than a retirement of whatever the tag happens to name now; a local re-read would miss it.
+ * @param {string} releaseTag Candidate annotated release tag.
+ * @param {string} tagObject Tag object read before the provider call.
+ * @param {string} tagCommit Commit the tag peels to, read before the provider call.
+ */
+function ensureCandidateTagStillNamesTheRetiredCommit(releaseTag, tagObject, tagCommit) {
+  const tagRef = `refs/tags/${releaseTag}`
+  const remote = remoteRefObjects([tagRef, `${tagRef}^{}`])
+  const remoteTagObject = remote.get(tagRef) ?? "nothing"
+  const remoteTagCommit = remote.get(`${tagRef}^{}`) ?? "nothing"
+
+  if (remoteTagObject === tagObject && remoteTagCommit === tagCommit) return
+
+  throw new Error(
+    `release-patch: origin moved ${releaseTag} from tag object ${tagObject} at commit ${tagCommit} to ` +
+    `${remoteTagObject} at ${remoteTagCommit} while the retirement read its pull request; the candidate state is ` +
+    "raced, so nothing was retired or prepared."
+  )
+}
+
 /** @typedef {(url: string, init: {method: string, headers: Record<string, string>, body?: string}) => Promise<{status: number, payload: unknown}>} GateFetchImpl */
 
 /**
@@ -2457,7 +2649,7 @@ function ensureMergeReadback(readback, prNumber, gatedHeadSha, candidate) {
 /**
  * @param {GateClient} client Provider client.
  * @param {number} prNumber Pull request number.
- * @returns {Promise<{number: number, state: string, merged: boolean, mergeable: boolean, headSha: string, mergeCommitSha: string | null}>} Verified pull request state.
+ * @returns {Promise<{number: number, state: string, merged: boolean, mergeable: boolean, headSha: string, headRef: string | null, mergeCommitSha: string | null}>} Verified pull request state.
  */
 async function readVerifiedPullRequest(client, prNumber) {
   const pull = await client.readPullRequest(prNumber)
@@ -2623,6 +2815,7 @@ const cliModeRunners = new Map([
   ["bumpBranch", (/** @type {CliMode} */ mode) => runTagDerivedMode(undefined, undefined, true, mode.branch)],
   ["reconcilePublished", (/** @type {CliMode} */ mode) => runTagDerivedMode(mode.reconcilePublished, mode.expectedGitHead, undefined, undefined)],
   ["bootstrapPublished", (/** @type {CliMode} */ mode) => runBootstrapMode(/** @type {string} */ (mode.bootstrapPublished), /** @type {string} */ (mode.expectedGitHead))],
+  ["retireCandidate", (/** @type {CliMode} */ mode) => runRetirementMode(/** @type {number} */ (mode.retireCandidate), mode.branch)],
   ["finishThroughPr", (/** @type {CliMode} */ mode) => runFinishThroughPrMode(/** @type {number} */ (mode.finishThroughPr))]
 ])
 
