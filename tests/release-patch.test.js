@@ -118,6 +118,17 @@ function pauseAt(stage) {
 
 const command = args[0]
 
+// Records only that npm was given a token environment credential, never its value.
+if (process.env.NODE_AUTH_TOKEN_MARKER && process.env.NODE_AUTH_TOKEN) {
+  writeFileSync(process.env.NODE_AUTH_TOKEN_MARKER, "set\\n")
+}
+
+if (command === "config" && args[1] === "get") {
+  const path = args[2] === "userconfig" ? process.env.FAKE_USERCONFIG_PATH : process.env.FAKE_GLOBALCONFIG_PATH
+  if (path) process.stdout.write(path + "\\n")
+  process.exit(0)
+}
+
 if (command === "whoami") {
   process.exit(process.env.NPM_WHOAMI_FAIL === "1" ? 1 : 0)
 }
@@ -173,6 +184,10 @@ if (command === "publish") {
     process.exit(0)
   }
   pauseAt("publish")
+  if (process.env.NPM_PUBLISH_REFUSAL) {
+    process.stderr.write(process.env.NPM_PUBLISH_REFUSAL + "\\n")
+    process.exit(1)
+  }
   if (process.env.NPM_PUBLISH_FAIL === "1") {
     process.stderr.write("npm error code E500\\nnpm error the publish failed\\n")
     process.exit(1)
@@ -1311,6 +1326,110 @@ test("refuses to release when the working tree has uncommitted changes", () => {
 test("rejects unknown CLI arguments before doing anything", () => {
   withRelease({scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"]}, (context) => {
     assertBlocked(context, /unknown argument "--bogus"/u, {args: ["--bogus"]})
+  })
+})
+
+/**
+ * Writes an npm config fixture so the credential scan follows a known file instead of whatever npm
+ * config the machine running the suite happens to have.
+ * @param {ScenarioContext} context The scenario context.
+ * @param {string} contents The npmrc contents.
+ * @returns {string} The fixture path.
+ */
+function npmConfigFixture(context, contents) {
+  const path = join(context.workspace, "npmrc")
+
+  writeFileSync(path, contents)
+
+  return path
+}
+
+const npmRegistryOnlyConfig = "registry=https://registry.npmjs.org/\n"
+
+test("a configured npm credential is not replaced by an interactive login when npm's account endpoints refuse it", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const userconfig = npmConfigFixture(context, "//registry.npmjs.org/:_authToken=granular-token-value\n")
+    const result = runCli(context, {env: {NPM_WHOAMI_FAIL: "1", FAKE_USERCONFIG_PATH: userconfig, NPM_TOKEN: "", NODE_AUTH_TOKEN: ""}})
+    const commands = commandsOf(context)
+
+    assert.equal(result.failure, undefined, `a granular token must reach publication:\n${result.output}`)
+    assert.equal(ranCommand(commands, "npm login"), false, "a refused account endpoint must not fall into an interactive login")
+    assert.match(result.output, /publication of my-pkg decides whether it works/u)
+    assert.ok(registryOf(context).includes("my-pkg@1.0.1"))
+  })
+})
+
+test("NPM_TOKEN is handed to npm through NODE_AUTH_TOKEN when npm has no credential of its own", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const userconfig = npmConfigFixture(context, npmRegistryOnlyConfig)
+    const marker = join(context.workspace, "node-auth-token-seen")
+    const token = "npm-token-value-must-never-be-printed"
+    const result = runCli(context, {env: {NPM_WHOAMI_FAIL: "1", FAKE_USERCONFIG_PATH: userconfig, NPM_TOKEN: token, NODE_AUTH_TOKEN: "", NODE_AUTH_TOKEN_MARKER: marker}})
+
+    assert.equal(result.failure, undefined, `NPM_TOKEN must authenticate the release:\n${result.output}`)
+    assert.equal(existsSync(marker), true, "npm must receive NPM_TOKEN through the variable its registry client reads")
+    assert.equal(result.output.includes(token), false, "a registry credential must never reach the CLI's output")
+    assert.equal(ranCommand(commandsOf(context), "npm login"), false)
+  })
+})
+
+test("a non-interactive session with no npm credential stops before any release mutation", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const userconfig = npmConfigFixture(context, npmRegistryOnlyConfig)
+    const output = assertBlocked(context, /cannot answer the prompts of an interactive `npm login`/u, {
+      env: {NPM_WHOAMI_FAIL: "1", FAKE_USERCONFIG_PATH: userconfig, FAKE_GLOBALCONFIG_PATH: "", NPM_TOKEN: "", NODE_AUTH_TOKEN: ""}
+    })
+
+    assert.match(output, /_authToken/u)
+    assert.match(output, /NODE_AUTH_TOKEN \(or NPM_TOKEN\)/u)
+    assert.match(output, /Never place a token in the repository/u)
+    assert.equal(ranCommand(commandsOf(context), "npm login"), false, "an unanswerable prompt must never be invoked")
+  })
+})
+
+test("a 404 publication refusal names the package and the token scope a granular token must cover", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const {failure, output} = runCli(context, {env: {
+      NPM_PUBLISH_REFUSAL: "npm error code E404\nnpm error 404 Not Found - PUT https://registry.npmjs.org/my-pkg - Not found"
+    }})
+
+    assert.ok(failure, "a refused publication must still exit non-zero")
+    assert.match(output, /npm refused the publication request for my-pkg \(404\)/u)
+    assert.match(output, /answers 404 on that PUT rather than 401/u)
+    assert.match(output, /release-patch --resume/u)
+  })
+})
+
+test("a 403 publication refusal separates a credential that may not publish the package", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const {failure, output} = runCli(context, {env: {
+      NPM_PUBLISH_REFUSAL: "npm error code E403\nnpm error 403 Forbidden - PUT https://registry.npmjs.org/my-pkg - You do not have permission to publish \"my-pkg\""
+    }})
+
+    assert.ok(failure)
+    assert.match(output, /npm refused permission to publish my-pkg \(403\)/u)
+    assert.match(output, /may not publish my-pkg/u)
+  })
+})
+
+test("a 401 publication refusal says the credential itself was refused", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const {failure, output} = runCli(context, {env: {
+      NPM_PUBLISH_REFUSAL: "npm error code E401\nnpm error 401 Unauthorized - PUT https://registry.npmjs.org/my-pkg - Invalid token"
+    }})
+
+    assert.ok(failure)
+    assert.match(output, /npm refused the credentials it was given \(401\) for my-pkg/u)
+  })
+})
+
+test("a publish failure npm does not classify keeps the resume recovery text unchanged", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"]}, (context) => {
+    const {failure, output} = runCli(context, {env: {NPM_PUBLISH_FAIL: "1"}})
+
+    assert.ok(failure)
+    assert.match(output, /tagged on origin but not on npm/u)
+    assert.equal(output.includes("refused the credentials"), false, "an unclassified refusal must not invent a credential diagnosis")
   })
 })
 

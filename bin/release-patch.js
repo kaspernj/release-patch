@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {execFileSync, execSync} from "node:child_process"
+import {execFileSync, execSync, spawnSync} from "node:child_process"
 import {existsSync, mkdtempSync, readFileSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join, resolve} from "node:path"
@@ -321,13 +321,142 @@ function ensureCleanWorkingTree() {
   }
 }
 
-/** Logs in to npm if there is no authenticated user yet. */
-function ensureNpmAuth() {
+// npm resolves its own config paths, and those files — not `npm config get _authToken`, which npm
+// refuses to print — are the only place a configured credential can be recognised.
+const npmConfigPathKeys = ["userconfig", "globalconfig"]
+
+/** Matches an npmrc line that configures a registry credential, with or without a registry prefix. */
+const npmAuthTokenConfigLine = /^\s*(?:\/\/\S+\s*:\s*)?_auth(?:Token)?\s*=\s*\S/u
+
+/**
+ * Reports whether the environment carries a registry credential in `NODE_AUTH_TOKEN`, the variable
+ * npm's registry client reads. Only presence is reported: a token value is never returned or printed.
+ * @returns {boolean} Whether `NODE_AUTH_TOKEN` carries a credential.
+ */
+function npmEnvironmentCarriesNodeAuthToken() {
+  return (process.env.NODE_AUTH_TOKEN ?? "").trim() !== ""
+}
+
+/**
+ * Reports whether npm's own config files configure a registry credential. The path is asked from npm
+ * so the scan follows exactly the files publication will read; a path npm cannot report is treated as
+ * absent rather than guessed, and only the key is inspected — never the value.
+ * @returns {boolean} Whether an npm config file configures a credential.
+ */
+function npmConfigFilesConfigureAuthToken() {
+  return npmConfigPathKeys.some((key) => npmConfigFileConfiguresAuthToken(key))
+}
+
+/**
+ * @param {string} key npm's config-path key (`userconfig` or `globalconfig`).
+ * @returns {boolean} Whether that npm config file configures a registry credential.
+ */
+function npmConfigFileConfiguresAuthToken(key) {
+  const path = npmConfigPath(key)
+
+  if (path === "") return false
+
+  try {
+    return readFileSync(path, "utf8").split("\n").some((line) => npmAuthTokenConfigLine.test(line))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * @param {string} key npm's config-path key.
+ * @returns {string} The path npm reports for that key, or an empty string when it reports none.
+ */
+function npmConfigPath(key) {
+  try {
+    return runCaptureArgs("npm", ["config", "get", key]).trim()
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * @returns {boolean} Whether npm can already authenticate with a credential of its own: one in a config
+ * file it will read, or the token environment variable its registry client reads.
+ */
+function npmHasOwnCredential() {
+  return npmConfigFilesConfigureAuthToken() || npmEnvironmentCarriesNodeAuthToken()
+}
+
+/**
+ * @returns {boolean} Whether any registry credential is available, counting the CI-convention
+ * `NPM_TOKEN` that npm does not read until it is adopted below.
+ */
+function npmCredentialAvailable() {
+  return npmHasOwnCredential() || (process.env.NPM_TOKEN ?? "").trim() !== ""
+}
+
+/**
+ * Gives npm the CI-convention `NPM_TOKEN` through `NODE_AUTH_TOKEN`, the variable npm's registry client
+ * actually reads, because npm does not read a bare `NPM_TOKEN` on its own. It is applied only when npm
+ * has no credential of its own, so a configured npmrc token is never overridden, and the value moves
+ * between this process's environment only.
+ */
+function adoptNpmTokenForNpm() {
+  const npmToken = (process.env.NPM_TOKEN ?? "").trim()
+
+  if (npmToken === "") return
+  if (npmHasOwnCredential()) return
+
+  process.env.NODE_AUTH_TOKEN = npmToken
+}
+
+/**
+ * @returns {boolean} Whether npm's account endpoints accept the current credentials. `false` is not
+ * evidence that publication cannot authenticate — those endpoints refuse granular tokens.
+ */
+function npmWhoamiAccepted() {
   try {
     execSync("npm whoami", {stdio: "ignore"})
+
+    return true
   } catch {
-    run("npm login")
+    return false
   }
+}
+
+/**
+ * Resolves npm authentication without treating a refused account endpoint as "no credentials".
+ *
+ * When `npm whoami` succeeds the session is authenticated and nothing else is needed. When it fails,
+ * the gate asks only whether a credential exists at all: a granular access token is refused by the
+ * account endpoints but accepted by the publish path, so publication of the package decides whether
+ * that credential works, and an interactive `npm login` must not stand in for that decision. The
+ * interactive login is attempted only when no credential exists and the session can answer prompts;
+ * in a non-interactive session the release stops before any mutation with the credential sources named.
+ * @param {string} packageName The validated package name the credential has to publish.
+ */
+function ensureNpmAuth(packageName) {
+  const credentialAvailable = npmCredentialAvailable()
+
+  adoptNpmTokenForNpm()
+
+  if (npmWhoamiAccepted()) return
+
+  if (credentialAvailable) {
+    console.log(
+      `release-patch: npm's account endpoints did not accept the configured credential. A granular access token ` +
+      `is refused there even when it publishes normally, so publication of ${packageName} decides whether it works.`
+    )
+
+    return
+  }
+
+  if (!process.stdin.isTTY) {
+    throw new Error(
+      `release-patch: npm is not authenticated and no registry credential is configured, and this session cannot ` +
+      `answer the prompts of an interactive \`npm login\`. Configure a credential npm can read before releasing ` +
+      `${packageName}: an \`_authToken\` entry in npm's user config, or the NODE_AUTH_TOKEN (or NPM_TOKEN) ` +
+      "environment variable. Never place a token in the repository."
+    )
+  }
+
+  run("npm login")
 }
 
 /**
@@ -759,20 +888,86 @@ function ensureNoStrayReleaseChanges() {
 }
 
 /**
+ * Runs `npm publish` with both streams captured so npm's own refusal can be classified from its
+ * response, replaying everything npm printed so nothing the operator would have seen is hidden.
+ * stdin stays inherited so npm can still answer an interactive authentication prompt.
+ * @returns {{published: boolean, output: string}} Whether npm accepted the publication, and its output.
+ */
+function runNpmPublish() {
+  const result = spawnSync("npm", ["publish"], {encoding: "utf8", stdio: ["inherit", "pipe", "pipe"]})
+  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`
+
+  process.stderr.write(output)
+
+  return {published: result.status === 0, output}
+}
+
+/**
+ * Collects the HTTP statuses npm reported for the publication request itself, from both its `code E4xx`
+ * line and its `<status> <reason> - PUT <url>` line.
+ * @param {string} output npm's captured publish output.
+ * @returns {Set<string>} The reported statuses, as bare numbers.
+ */
+function npmPublishRefusalStatuses(output) {
+  const statuses = new Set()
+
+  for (const match of output.matchAll(/\bcode\s+E(401|403|404)\b/gu)) statuses.add(match[1])
+  for (const match of output.matchAll(/\b(401|403|404)\s[^\n]*?-\s*PUT\s\S+/gu)) statuses.add(match[1])
+
+  return statuses
+}
+
+/**
+ * Turns npm's publication refusal into the diagnosis an operator can act on. A granular access token is
+ * accepted by the publish path but refused by npm's account endpoints, and a token whose scope excludes
+ * this package answers 403 or 404 on the PUT for it rather than 401, so the status says whether the
+ * credential was refused outright or simply cannot publish this package.
+ * @param {string} packageName The package whose publication was refused.
+ * @param {string} output npm's captured publish output.
+ * @returns {string} The diagnosis sentence, or an empty string when npm reported no recognisable refusal.
+ */
+function publishRefusalDiagnosis(packageName, output) {
+  const statuses = npmPublishRefusalStatuses(output)
+
+  if (statuses.has("401")) {
+    return `npm refused the credentials it was given (401) for ${packageName}: no credential is configured, ` +
+      "or the configured token is no longer valid. Configure a credential npm can read — an `_authToken` " +
+      "entry in npm's user config, or NODE_AUTH_TOKEN."
+  }
+
+  if (statuses.has("403")) {
+    return `npm refused permission to publish ${packageName} (403): it either received no credential or a ` +
+      `credential that may not publish ${packageName}. Check that a credential is configured and that its ` +
+      "scope and the package's publish permissions cover this package."
+  }
+
+  if (statuses.has("404")) {
+    return `npm refused the publication request for ${packageName} (404). A granular access token whose scope ` +
+      `excludes ${packageName} answers 404 on that PUT rather than 401, so check the token's package scope ` +
+      "before concluding the token itself is invalid."
+  }
+
+  return ""
+}
+
+/**
  * Publishes after the release refs are public, preserving resume recovery on any registry failure.
  * @param {string} packageName The validated package name.
  * @param {string} version The exact version being released.
  * @param {string} releaseTag The already-pushed annotated release tag.
  */
 function publishAndVerify(packageName, version, releaseTag) {
-  try {
-    run("npm publish")
-  } catch (error) {
+  const publication = runNpmPublish()
+
+  if (!publication.published) {
     throw new Error(
-      `release-patch: the release commit and tag ${releaseTag} were pushed to origin, but \`npm publish\` failed, ` +
-      `so ${packageName}@${version} is tagged on origin but not on npm. After resolving the publish failure, run ` +
-      "`release-patch --resume` to publish exactly this tagged version; it will not create another commit or tag.",
-      {cause: error}
+      [
+        `release-patch: the release commit and tag ${releaseTag} were pushed to origin, but \`npm publish\` ` +
+        `failed, so ${packageName}@${version} is tagged on origin but not on npm.`,
+        publishRefusalDiagnosis(packageName, publication.output),
+        "After resolving the publish failure, run `release-patch --resume` to publish exactly this tagged " +
+        "version; it will not create another commit or tag."
+      ].filter((part) => part !== "").join(" ")
     )
   }
 
@@ -1987,7 +2182,7 @@ function runIsolatedResume(context, options) {
   ensureLatestMaster()
   const masterCommit = runCaptureArgs("git", ["rev-parse", "--verify", "HEAD"]).trim()
   const masterPackageJson = readValidatedPackageJson()
-  ensureNpmAuth()
+  ensureNpmAuth(masterPackageJson.name)
   fetchTags()
 
   if (options.candidate !== undefined) ensureGatedCandidateStillBound(options.candidate, "the finish worktree boundary")
@@ -2193,7 +2388,7 @@ function runBootstrapMode(version, expectedGitHead) {
   const pushUrl = originPushUrl()
   const githubRepository = githubRepositoryFromOriginUrl(pushUrl)
 
-  ensureNpmAuth()
+  ensureNpmAuth(packageJson.name)
   // Keep all local tags and fetch every remote tag: bootstrap must reject an existing semver tag,
   // never prune it away. The exact requested tag is accepted only as validated retry state.
   fetchTags()
@@ -2217,7 +2412,7 @@ function runTagDerivedMode(reconcilePublished, expectedGitHead, bumpBranch, requ
   const packageJson = readValidatedPackageJson()
   const packageName = packageJson.name
 
-  ensureNpmAuth()
+  ensureNpmAuth(packageName)
   // Git tags are the source of truth. Normal and reconciliation releases derive from origin's
   // authoritative tag set, pruning local-only or stale tags and force-updating changed ones first.
   fetchOriginAuthoritativeTags()
