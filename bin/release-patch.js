@@ -163,22 +163,43 @@ function parseFinishThroughPrArgs(args) {
 }
 
 /**
- * Parses the rejected-candidate retirement mode. The pull request number is required and must be a plain
- * positive integer, so a typo cannot retire a different candidate; the branch override is optional and must
- * be a Git-acceptable ref name, checked before any release mutation so a bad name cannot be pushed.
  * @param {string[]} args CLI arguments beginning with --retire-candidate.
  * @returns {CliMode} Retirement mode.
  */
 function parseRetireCandidateArgs(args) {
-  if (args.length === 1 || !/^[1-9]\d*$/u.test(args[1])) throwInvalidRetireCandidateArgs()
+  const branch = parseRetireCandidateBranchArg(args)
 
-  const mode = {kind: "retireCandidate", help: false, resume: false, retireCandidate: Number(args[1])}
+  if (branch === null || !isPullRequestNumber(args[1])) throwInvalidRetireCandidateArgs()
 
-  if (args.length === 2) return mode
+  return {kind: "retireCandidate", help: false, resume: false, retireCandidate: Number(args[1]), ...branch}
+}
 
-  if (args[2] !== "--branch" || !gitSucceeds(["check-ref-format", `refs/heads/${args[3]}`])) throwInvalidRetireCandidateArgs()
+/**
+ * Reads the optional branch override that follows the pull request number.
+ * @param {string[]} args CLI arguments beginning with --retire-candidate.
+ * @returns {{branch?: string} | null} The override map, or null when the invocation is malformed.
+ */
+function parseRetireCandidateBranchArg(args) {
+  if (args.length === 2) return {}
 
-  return {...mode, branch: args[3]}
+  return isNamedBranchOverride(args) ? {branch: args[3]} : null
+}
+
+/**
+ * @param {string[]} args CLI arguments beginning with --retire-candidate <number>.
+ * @returns {boolean} Whether they are exactly `--branch <Git-acceptable branch name>`.
+ */
+function isNamedBranchOverride(args) {
+  return args.length === 4 && args[2] === "--branch" && gitSucceeds(["check-ref-format", `refs/heads/${args[3]}`])
+}
+
+/**
+ * A pull request number must be a plain positive integer, so a typo cannot retire a different candidate.
+ * @param {string | undefined} value Candidate number.
+ * @returns {boolean} Whether it names one pull request.
+ */
+function isPullRequestNumber(value) {
+  return typeof value === "string" && /^[1-9]\d*$/u.test(value)
 }
 
 /**
@@ -2446,15 +2467,12 @@ function ensureRetirementBelongsToCandidatePullRequest(pull, prNumber, releaseTa
 function ensureCandidateTagStillNamesTheRetiredCommit(releaseTag, tagObject, tagCommit) {
   const tagRef = `refs/tags/${releaseTag}`
   const remote = remoteRefObjects([tagRef, `${tagRef}^{}`])
-  const remoteTagObject = remote.get(tagRef) ?? "nothing"
-  const remoteTagCommit = remote.get(`${tagRef}^{}`) ?? "nothing"
 
-  if (remoteTagObject === tagObject && remoteTagCommit === tagCommit) return
+  if (remote.get(tagRef) === tagObject && remote.get(`${tagRef}^{}`) === tagCommit) return
 
   throw new Error(
-    `release-patch: origin moved ${releaseTag} from tag object ${tagObject} at commit ${tagCommit} to ` +
-    `${remoteTagObject} at ${remoteTagCommit} while the retirement read its pull request; the candidate state is ` +
-    "raced, so nothing was retired or prepared."
+    `release-patch: origin no longer carries ${releaseTag} at tag object ${tagObject} commit ${tagCommit} after ` +
+    "the retirement read its pull request; the candidate state is raced, so nothing was retired or prepared."
   )
 }
 

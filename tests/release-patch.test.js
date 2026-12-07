@@ -3818,7 +3818,7 @@ test("the retirement refuses when origin moves the candidate tag while the provi
     ])
 
     assert.ok(failure, "a candidate tag that moved during the provider read is a raced state, not a retirement")
-    assert.match(output, new RegExp(`origin moved v1\\.0\\.1 from tag object [0-9a-f]{40} at commit ${retiredCommit} to ${repairedCommit}`, "u"))
+    assert.match(output, new RegExp(`origin no longer carries v1\\.0\\.1 at tag object [0-9a-f]{40} commit ${retiredCommit} after the retirement read its pull request`, "u"))
     assert.equal(originRef(context, "refs/tags/v1.0.1^{commit}"), repairedCommit, "the retirement must not move or restore the tag it refused to retire")
     assertRetirementPreparedNothing(context)
   })
