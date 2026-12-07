@@ -44,6 +44,8 @@ release-patch --resume
 
 `--resume` publishes the **existing** latest annotated tag without bumping, committing or creating another tag. It syncs `master`, requires the tag to be an ancestor of current master history, and requires current master's package name/version to match the tagged release identity. It then binds the exact synced master commit and annotated tag object, creates an isolated detached Git worktree at that tag's commit, validates the tagged manifest and re-runs the dependency, build and dry-run gates there. Immediately before the atomic push and again before publication, it requires both worktree HEAD and the clean tree to remain at that exact tagged commit. The non-force atomic push uses the validated object IDs as sources for `refs/heads/master` and the release tag, so concurrent local ref movement cannot change what reaches `origin` and conflicting remote movement is still rejected. This keeps later master changes out of the package while publishing and verifying the exact tagged version. The temporary worktree is removed and the caller's original branch or detached checkout is restored after every success or failure. SIGINT and SIGTERM are deferred through that cleanup and then re-delivered to preserve signal termination semantics; an accompanying release or cleanup error is still reported. If the version is already published, `--resume` is a verified no-op. Resume cannot be combined with another release mode.
 
+npm 12 defaults `allow-remote` to `none`, so a package whose own `package.json` pins a direct tarball URL fails that worktree install with `EALLOWREMOTE` before the build or the dry-run runs. The opt-in is invocation-scoped and reaches the isolated worktree because the helper runs `npm install` with `execSync`, which inherits the caller's environment: `npm_config_allow_remote=root npm run release:patch -- --resume`. `root` admits only the URLs the project's own `package.json` declares, which is exactly a pinned direct dependency, so the broader `all` is not needed. The helper adds no `--allow-remote` flag to its own commands, so every consumer keeps npm's defaults and opt in per invocation or per project `.npmrc`.
+
 ## Releasing through a protected default branch
 
 When the repository's default branch is protected against direct pushes, `git push --atomic origin master v<version>` is refused before anything reaches `origin` or npm, and the bump can only land through a pull request. `--bump-branch` cuts that bump with the unchanged validation and preparation phases and never targets the default branch:
@@ -98,7 +100,11 @@ so an empty declaration refuses instead of guessing. The bearer token is read fr
 In order, and with no mutation before any of it succeeds:
 
 1. **The gate names this repository.** The declared host, owner and repo must equal the checkout's `origin`
-   push URL, so a verdict read from another project can never authorize this release.
+   push URL, so a verdict read from another project can never authorize this release. Repository identity is
+   host + owner + repository, never the transport endpoint: userinfo and the port are captured separately and
+   normalized out of the host, so `ssh://git@host:2223/owner/repo.git` and `https://host/owner/repo.git` name
+   the same repository. A transport port in `release-gate.json` would break the verdict reads instead of
+   fixing them, because the gate queries the provider's API host.
 2. **The verdict is one current generation covering the declared matrix.** Every declared context must have a
    newest row reporting a terminal success for that commit, and that row must belong to the single current
    generation the provider reported for the commit. A provider's `mergeable: true` is never a verdict; a
