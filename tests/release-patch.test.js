@@ -3064,7 +3064,7 @@ function simulateProviderMerge(context, preparedCommit) {
 function assertNoGateMutation(context, prNumber) {
   const commands = commandsOf(context)
 
-  assert.equal(commands.some((line) => line.startsWith("POST")), false, `no merge may be attempted for pull request ${prNumber}`)
+  assert.equal(commands.some((line) => line.includes(`/pulls/${prNumber}/merge`)), false, `no merge may be attempted for pull request ${prNumber}`)
   assert.equal(ranCommand(commands, "npm publish"), false, "a refused gate must not publish")
   assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
 }
@@ -3186,10 +3186,10 @@ test("the gate refuses an empty declared matrix instead of guessing which checks
   assert.throws(() => gateConfig({requiredContexts: []}), /must declare a non-empty requiredContexts list/u)
 })
 
-test("the provider client merges only through the provider's own normal endpoint shape, pinned to the gated head", async () => {
+test("the provider client merges through each provider's documented verb and body, pinned to the gated head", async () => {
   const provider = scriptedProvider([
     {method: "POST", path: "/pulls/7/merge", payload: {message: ""}},
-    {method: "POST", path: "/pulls/7/merge", payload: {message: ""}}
+    {method: "PUT", path: "/pulls/7/merge", payload: {message: ""}}
   ])
 
   await createProviderClient(gateConfig(), provider.fetchImpl, "fixture-token").mergePullRequest(7, gateHead)
@@ -3197,8 +3197,21 @@ test("the provider client merges only through the provider's own normal endpoint
 
   assert.deepEqual(provider.calls, [
     `POST /api/v1/repos/${gateIdentity.owner}/${gateIdentity.repo}/pulls/7/merge {"Do":"merge","head_commit_id":"${gateHead}"}`,
-    `POST /repos/${gateIdentity.owner}/${gateIdentity.repo}/pulls/7/merge {"merge_method":"merge","commit_id":"${gateHead}"}`
+    `PUT /repos/${gateIdentity.owner}/${gateIdentity.repo}/pulls/7/merge {"merge_method":"merge","sha":"${gateHead}"}`
   ])
+})
+
+test("the provider client refuses instead of falling back when a provider does not accept the other provider's verb", async () => {
+  const githubOnlyRoutes = scriptedProvider([{method: "PUT", path: "/pulls/7/merge", payload: {message: ""}}])
+
+  await assert.rejects(
+    () => createProviderClient(gateConfig(), githubOnlyRoutes.fetchImpl, "fixture-token").mergePullRequest(7, gateHead),
+    /refused the normal merge of pull request 7/u
+  )
+
+  assert.deepEqual(githubOnlyRoutes.calls, [
+    `POST /api/v1/repos/${gateIdentity.owner}/${gateIdentity.repo}/pulls/7/merge {"Do":"merge","head_commit_id":"${gateHead}"}`
+  ], "the fixture must refuse the mismatched verb rather than serve it")
 })
 
 test("the shipped command refuses to merge or publish while the required matrix is pending at the exact head", () => {
@@ -3388,7 +3401,7 @@ test("the shipped command refuses a candidate that is not the latest release tag
   })
 })
 
-test("the shipped command pins the merge request to the gated head and stops when the provider refuses it", () => {
+test("the shipped command pins the Forgejo merge request to the gated head and stops when the provider refuses it", () => {
   withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
     const baselineCommit = revParse(context.origin, "master")
     const preparedCommit = prepareProtectedBump(context)
@@ -3414,10 +3427,57 @@ test("the shipped command pins the merge request to the gated head and stops whe
     assert.match(output, new RegExp(`refused the normal merge of pull request 7 at ${preparedCommit}`, "u"))
 
     const commands = commandsOf(context)
-    const mergeCall = commands.find((line) => line.startsWith("POST "))
+    const mergeCall = commands.find((line) => line.includes("/pulls/7/merge"))
 
     assert.ok(mergeCall, "the merge request must carry the gated head, not only the pull request number")
+    assert.match(mergeCall, /^POST /u, "Forgejo's merge route is POST")
     assert.match(mergeCall, new RegExp(`"head_commit_id":"${preparedCommit}"`, "u"))
+    assert.equal(ranCommand(commands, "npm publish"), false, "a refused merge must not publish")
+    assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
+    assert.equal(originRef(context, "refs/heads/master"), baselineCommit, "the protected default branch must not move")
+  })
+})
+
+test("the shipped command sends GitHub's documented merge verb and sha field, and a stale head publishes nothing", () => {
+  withRelease({name: "my-pkg", scripts: {}, packageLock: true, annotatedTags: ["v1.0.0"], published: ["my-pkg@1.0.0"], gitignore: gateGitignore}, (context) => {
+    const baselineCommit = revParse(context.origin, "master")
+    const preparedCommit = prepareProtectedBump(context)
+    const githubIdentity = {provider: "github", host: "github.com", owner: "fixture-owner", repo: "fixture-repository"}
+
+    writeGateConfig(context, githubIdentity)
+    clearCommands(context)
+
+    const open = providerPull(7, preparedCommit, {mergeable: true})
+    const green = providerGeneration(preparedCommit, [providerRow("TensorBuzz: Lint", "success"), providerRow("TensorBuzz: Tests", "success")])
+
+    // The fixture scripts only the route GitHub documents: PUT with `sha`. A POST merge request finds no
+    // entry, so the fixture itself refuses the wrong verb instead of serving it.
+    const {failure, output} = runGateCli(context, [
+      {method: "GET", path: "/pulls/7", payload: open},
+      {method: "GET", path: `/commits/${preparedCommit}/status`, payload: green},
+      {method: "GET", path: "/pulls/7", payload: open},
+      {
+        method: "PUT",
+        path: "/pulls/7/merge",
+        status: 409,
+        payload: {message: "sha does not match the current head of the pull request"}
+      }
+    ], 7, {GIT_ORIGIN_URL: `git@${githubIdentity.host}:${githubIdentity.owner}/${githubIdentity.repo}.git`})
+
+    assert.ok(failure, "a stale head must stop the flow")
+    assert.match(output, new RegExp(`refused the normal merge of pull request 7 at ${preparedCommit}`, "u"))
+
+    const commands = commandsOf(context)
+    const mergeCall = commands.find((line) => line.includes("/pulls/7/merge"))
+
+    assert.ok(mergeCall, "the merge request must carry the gated head, not only the pull request number")
+    assert.match(mergeCall, new RegExp(`^PUT /repos/${githubIdentity.owner}/${githubIdentity.repo}/pulls/7/merge`, "u"), "GitHub's merge route is PUT")
+    assert.match(mergeCall, new RegExp(`"merge_method":"merge","sha":"${preparedCommit}"`, "u"))
+    assert.equal(
+      commands.some((line) => line.startsWith("POST ") && line.includes("/pulls/7/merge")),
+      false,
+      "the GitHub adapter must not post a merge request"
+    )
     assert.equal(ranCommand(commands, "npm publish"), false, "a refused merge must not publish")
     assertRegistryUnchanged(context, ["my-pkg@1.0.0"])
     assert.equal(originRef(context, "refs/heads/master"), baselineCommit, "the protected default branch must not move")

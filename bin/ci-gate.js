@@ -265,9 +265,24 @@ export function evaluateRequiredChecks(reportedSha, rows, requiredContexts) {
 }
 
 /**
+ * The provider's own documented merge request. Forgejo takes `POST` with `Do` plus `head_commit_id`
+ * (`MergePullRequestForm` in `services/forms/repo_form.go`); GitHub takes `PUT` with `merge_method` plus
+ * `sha` ("SHA that pull request head must match to allow merge"). Sending each provider its own contract is
+ * what makes the pinned head a guard the provider enforces rather than a field it ignores.
+ * @param {GateProvider} provider Provider the gate is configured for.
+ * @param {string} gatedHeadSha Head the gate verdict covered.
+ * @returns {{method: string, body: Record<string, string>}} Merge verb and body.
+ */
+function mergeRequestFor(provider, gatedHeadSha) {
+  return provider === "github"
+    ? {method: "PUT", body: {merge_method: "merge", sha: gatedHeadSha}}
+    : {method: "POST", body: {Do: "merge", head_commit_id: gatedHeadSha}}
+}
+
+/**
  * Builds the provider client. Only the documented pull-request and commit-status routes are reachable,
- * and the merge body is the provider's own normal shape, so the flow uses the same endpoint a human owner
- * would rather than any privileged path.
+ * and the merge request is the provider's own verb and body shape, so the flow uses the same endpoint a
+ * human owner would rather than any privileged path.
  * @param {GateConfig} config Validated configuration.
  * @param {FetchImpl} fetchImpl HTTP implementation.
  * @param {string} token Bearer token.
@@ -338,11 +353,8 @@ export function createProviderClient(config, fetchImpl, token) {
    * @param {string} gatedHeadSha Head the gate verdict covered.
    */
   async function mergePullRequest(number, gatedHeadSha) {
-    const body = config.provider === "github"
-      ? {merge_method: "merge", commit_id: gatedHeadSha}
-      : {Do: "merge", head_commit_id: gatedHeadSha}
-
-    const response = await call("POST", `/pulls/${number}/merge`, body)
+    const request = mergeRequestFor(config.provider, gatedHeadSha)
+    const response = await call(request.method, `/pulls/${number}/merge`, request.body)
 
     if (response.status !== 200) {
       throw new Error(

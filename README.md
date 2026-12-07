@@ -114,12 +114,13 @@ In order, and with no mutation before any of it succeeds:
    zero or several refuse. The candidate — tag, version, tagged commit and tag object — is carried through the
    finish transaction and re-proved at the finish worktree boundary and again immediately before publication,
    so a candidate superseded or moved while the finish runs stops the run with nothing published.
-4. **The merge goes through the provider's normal endpoint, pinned to the gated head.** The pull request is
-   re-read first and refuses if its head moved after the verdict, and the merge request itself carries the
-   gated head — `{"Do": "merge", "head_commit_id": "<gated head>"}` for Forgejo,
-   `{"merge_method": "merge", "commit_id": "<gated head>"}` for GitHub — so the provider decides at the moment
-   of the merge rather than on an earlier read: a head that moves between the last read and the merge request
-   is refused by the provider instead of merged. No privileged or forced path exists in this mode.
+4. **The merge goes through the provider's documented endpoint, pinned to the gated head.** The pull request
+   is re-read first and refuses if its head moved after the verdict, and the merge request itself uses that
+   provider's own verb and expected-head field — `POST` with `{"Do": "merge", "head_commit_id": "<gated head>"}`
+   for Forgejo, `PUT /repos/<owner>/<repo>/pulls/<number>/merge` with
+   `{"merge_method": "merge", "sha": "<gated head>"}` for GitHub — so the provider decides at the moment of the
+   merge rather than on an earlier read: a head that moves between the last read and the merge request is
+   refused by the provider instead of merged. No privileged or forced path exists in this mode.
 5. **The readback binds the publication to the gated source.** The reported merge commit must be an ancestor
    of `origin/master`; the annotated tag's commit must be an ancestor of that merge commit, so a squash or
    rebase that rewrote the tagged source refuses; `origin`'s tag ref must still peel to the gated commit;
