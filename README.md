@@ -55,6 +55,8 @@ release-patch --resume
 
 `--resume` publishes the **existing** latest annotated tag without bumping, committing or creating another tag. It syncs `master`, requires the tag to be an ancestor of current master history, and requires current master's package name/version to match the tagged release identity. It then binds the exact synced master commit and annotated tag object, creates an isolated detached Git worktree at that tag's commit, validates the tagged manifest and re-runs the dependency, build and dry-run gates there. Immediately before the atomic push and again before publication, it requires both worktree HEAD and the clean tree to remain at that exact tagged commit. The non-force atomic push uses the validated object IDs as sources for `refs/heads/master` and the release tag, so concurrent local ref movement cannot change what reaches `origin` and conflicting remote movement is still rejected. This keeps later master changes out of the package while publishing and verifying the exact tagged version. The temporary worktree is removed and the caller's original branch or detached checkout is restored after every success or failure. SIGINT and SIGTERM are deferred through that cleanup and then re-delivered to preserve signal termination semantics; an accompanying release or cleanup error is still reported. If the version is already published, `--resume` is a verified no-op. Resume cannot be combined with another release mode.
 
+npm 12 defaults `allow-remote` to `none`, so a package whose own `package.json` pins a direct tarball URL fails that worktree install with `EALLOWREMOTE` before the build or the dry-run runs. The opt-in is invocation-scoped and reaches the isolated worktree because the helper runs `npm install` with `execSync`, which inherits the caller's environment: `npm_config_allow_remote=root npm run release:patch -- --resume`. `root` admits only the URLs the project's own `package.json` declares, which is exactly a pinned direct dependency, so the broader `all` is not needed. The helper adds no `--allow-remote` flag to its own commands, so every consumer keeps npm's defaults and opt in per invocation or per project `.npmrc`.
+
 ## Releasing through a protected default branch
 
 When the repository's default branch is protected against direct pushes, `git push --atomic origin master v<version>` is refused before anything reaches `origin` or npm, and the bump can only land through a pull request. `--bump-branch` cuts that bump with the unchanged validation and preparation phases and never targets the default branch:
@@ -109,7 +111,11 @@ so an empty declaration refuses instead of guessing. The bearer token is read fr
 In order, and with no mutation before any of it succeeds:
 
 1. **The gate names this repository.** The declared host, owner and repo must equal the checkout's `origin`
-   push URL, so a verdict read from another project can never authorize this release.
+   push URL, so a verdict read from another project can never authorize this release. Repository identity is
+   host + owner + repository, never the transport endpoint: userinfo and the port are captured separately and
+   normalized out of the host, so `ssh://git@host:2223/owner/repo.git` and `https://host/owner/repo.git` name
+   the same repository. A transport port in `release-gate.json` would break the verdict reads instead of
+   fixing them, because the gate queries the provider's API host.
 2. **The verdict is one current generation covering the declared matrix.** Every declared context must have a
    newest row reporting a terminal success for that commit, and that row must belong to the single current
    generation the provider reported for the commit. A provider's `mergeable: true` is never a verdict; a
@@ -144,6 +150,39 @@ In order, and with no mutation before any of it succeeds:
 
 Nothing is cached between runs: every invocation re-reads the pull request and the current generation, so a
 retry acts on the state the provider holds now, never on an earlier decision.
+
+## Retiring a rejected candidate and cutting a fresh one
+
+A bump can be prepared, repaired and finally rejected without ever publishing: the annotated tag exists, npm
+has never held the version, and its bump branch now carries different source than the tag. Every other mode
+refuses that state on purpose — `--bump-branch` treats the unpublished tag as the candidate an earlier run
+prepared and refuses to derive a second version, and `--finish-through-pr` publishes only a tag that peels to
+the pull request's live head. `--retire-candidate` is the successor that state needs:
+
+```sh
+release-patch --retire-candidate 248
+```
+
+It reads the candidate the way the other tag-derived modes do — synced `master`, validated manifest, origin's
+authoritative tag set — and the candidate is the latest annotated `vX.Y.Z` tag. Every guard refuses before any
+mutation:
+
+- **The version is absent from npm.** A version npm holds is a shipped release, not a rejected candidate, and
+  retiring it would rewrite the record of what was published.
+- **The tagged commit never reached `master`.** If it did, the bump pull request merged and `--resume` is the
+  finish step; preparing a fresh candidate there would race a release already in the default branch.
+- **The pull request is unmerged and is the candidate's own bump pull request** (`release/v<version>`). A
+  merged pull request, or one whose head branch carries different source, is not evidence about this tag.
+- **The tag has not moved on origin while the provider read ran.** The annotated tag object and its peeled
+  commit are read before the provider call and re-read from `origin` after it, so a candidate somebody else is
+  acting on stops the run instead of being retired under it.
+
+Then it prepares the next patch as a fresh immutable candidate exactly as `--bump-branch` does: its own commit,
+its own annotated tag, one atomic push to its own `release/v<new version>` branch, never the default branch,
+nothing published. The retired tag and commit stay exactly where they are and that version number is never
+published again. The fresh candidate is finished only by its own pull request through `--finish-through-pr`, so
+its own required checks at its own exact head gate its merge and its publication — a retired candidate can
+never authorize a release.
 
 ## Bootstrapping an already-published no-tag package
 
@@ -254,7 +293,7 @@ You can also run it ad hoc without adding a script:
 npx release-patch
 ```
 
-When the repository's default branch is protected, prepare the bump on a release branch and finish it after its pull request merges — see [Releasing through a protected default branch](#releasing-through-a-protected-default-branch). `release-patch --finish-through-pr <number>` gates the merge and the finish on that repository's required checks in one command — see [Gating the merge and the finish on required checks](#gating-the-merge-and-the-finish-on-required-checks).
+When the repository's default branch is protected, prepare the bump on a release branch and finish it after its pull request merges — see [Releasing through a protected default branch](#releasing-through-a-protected-default-branch). `release-patch --finish-through-pr <number>` gates the merge and the finish on that repository's required checks in one command — see [Gating the merge and the finish on required checks](#gating-the-merge-and-the-finish-on-required-checks). When a prepared candidate was rejected and never published, `release-patch --retire-candidate <number>` leaves it exactly as recorded and cuts a fresh candidate — see [Retiring a rejected candidate and cutting a fresh one](#retiring-a-rejected-candidate-and-cutting-a-fresh-one).
 
 ## Requirements
 

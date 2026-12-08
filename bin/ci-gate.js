@@ -8,7 +8,7 @@
 /** @typedef {{provider: GateProvider, host: string, owner: string, repo: string, requiredContexts: string[], tokenEnv: string}} GateConfig */
 /** @typedef {{status: number, payload: unknown}} ProviderResponse */
 /** @typedef {(url: string, init: {method: string, headers: Record<string, string>, body?: string}) => Promise<ProviderResponse>} FetchImpl */
-/** @typedef {{number: number, state: string, merged: boolean, mergeable: boolean, headSha: string | null, mergeCommitSha: string | null}} PullRequestState */
+/** @typedef {{number: number, state: string, merged: boolean, mergeable: boolean, headSha: string | null, headRef: string | null, mergeCommitSha: string | null}} PullRequestState */
 /** @typedef {{context: string, status: string, description: string, generationTime: string, generationId: string | null}} CheckRow */
 /** @typedef {{passed: boolean, headSha: string, reasons: string[]}} GateVerdict */
 /** @typedef {{reportedSha: string, rows: CheckRow[]}} CheckGeneration */
@@ -117,6 +117,7 @@ function parsePullRequestState(payload, number) {
     merged: candidate.merged === true,
     mergeable: candidate.mergeable === true,
     headSha: gateNullableText(head.sha),
+    headRef: gateNullableText(head.ref),
     mergeCommitSha: gateNullableText(candidate.merge_commit_sha)
   }
 }
